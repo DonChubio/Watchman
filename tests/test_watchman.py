@@ -203,6 +203,45 @@ class WatchmanTestCase(unittest.TestCase):
         detect.assert_not_called()
         ping_sweep.assert_called_once_with(interface)
 
+    def test_network_scan_summary_records_target_status_and_counts(self) -> None:
+        interface = ipaddress.IPv4Interface("192.168.10.4/23")
+        with contextlib.redirect_stdout(io.StringIO()):
+            with (
+                mock.patch.object(watchman, "resolve_network_target", return_value=(interface, "subnet")),
+                mock.patch.object(watchman, "ping_local_subnet", return_value=False),
+                mock.patch.object(watchman, "read_arp_table", return_value={}),
+            ):
+                watchman.run_network_check(
+                    ping_subnet=True,
+                    network_target_mode="subnet",
+                    network_target_value="192.168.10.0/23",
+                )
+        scans = watchman.load_network_scan_events()
+        self.assertEqual(len(scans), 1)
+        self.assertIn("192.168.10.0/23", scans[0]["message"])
+        self.assertIn("übersprungen", scans[0]["message"])
+        self.assertIn("Geräte 0", scans[0]["message"])
+        self.assertIn("neu 0", scans[0]["message"])
+        self.assertEqual(watchman.load_history_events(kind="network"), scans)
+
+    def test_network_scan_history_retention_and_clear(self) -> None:
+        with mock.patch.object(watchman, "MAX_NETWORK_SCANS", 2):
+            for idx in range(3):
+                watchman.record_network_scan(
+                    f"192.168.{idx}.0/24",
+                    "subnet",
+                    "completed",
+                    active_devices=idx + 1,
+                    new_devices=idx,
+                )
+        scans = watchman.load_network_scan_events()
+        self.assertEqual(len(scans), 2)
+        self.assertNotIn("192.168.0.0/24", scans[0]["message"])
+        self.assertIn("192.168.1.0/24", scans[0]["message"])
+        self.assertEqual(watchman.count_history_entries(), 2)
+        watchman.clear_events_file()
+        self.assertEqual(watchman.count_history_entries(), 0)
+
     def test_subnet_cli_runs_only_network_check_with_selected_cidr(self) -> None:
         interface = ipaddress.IPv4Interface("192.168.5.0/24")
         with (
@@ -256,8 +295,9 @@ class WatchmanTestCase(unittest.TestCase):
         interface = ipaddress.IPv4Interface("10.0.0.1/8")
         with contextlib.redirect_stdout(io.StringIO()) as output:
             with mock.patch.object(watchman, "ping_host") as ping:
-                watchman.ping_local_subnet(interface)
+                completed = watchman.ping_local_subnet(interface)
         ping.assert_not_called()
+        self.assertFalse(completed)
         self.assertIn("übersprungen", output.getvalue())
 
     def test_sqlite_wal_and_legacy_migration(self) -> None:
