@@ -38,6 +38,8 @@ Neue Geräte und Dateiänderungen bleiben so lange markiert, bis der Vergleichss
 - Nur Heimnetz (mit Ping-Refresh): `python3 watchman.py --network --ping-subnet`
 - Mehrere Ordner überwachen: `python3 watchman.py --files -d /pfad/eins -d /pfad/zwei`
 - Mit Ignorier-Mustern & Limit: `python3 watchman.py --files --ignore "*.log,*.tmp" --max-files 1000`
+- Ping-Sweep über ein bestimmtes Interface: `python3 watchman.py --interface en0`
+- Ping-Sweep für ein manuelles IPv4-Subnetz: `python3 watchman.py --subnet 192.168.1.0/24`
 - Logs datensparsam exportieren: `python3 watchman.py --export-logs md --redact --export-out /pfad/bericht.md`
 - JSON-Ausgabe für Skripte/Cronjobs: `python3 watchman.py --once --json`
 - Mit Live-Benachrichtigungen (macOS): `python3 watchman.py --watch 30 --notify`
@@ -53,4 +55,4 @@ python3 -m unittest discover -s tests -v
 
 Nur im eigenen Netzwerk und für eigene Verzeichnisse verwenden. Vergleichsstände und Ereignis-Logs werden transaktionssicher in SQLite (`watchman.db`, Python-Standardbibliothek `sqlite3`) gespeichert; vorhandene Alt-Dateien (`known_devices.json`, `file_baseline.json`, `watchman_events.jsonl`) werden beim ersten Start automatisch übernommen. Datenbank und Standard-Exporte (`watchman.db*`, `watchman_export_*`) bleiben lokal und sind per `.gitignore` ausgeschlossen.
 
-Mit `--redact` werden Nachrichteninhalte in exportierten Ereignissen durch `[REDACTED]` ersetzt; Zeitstempel, Bereich und Stufe bleiben erhalten. Der Ping-Sweep ermittelt das Subnetz der Standardroute und wird bei mehr als 254 möglichen Zielen übersprungen.
+Mit `--redact` werden Nachrichteninhalte in exportierten Ereignissen durch `[REDACTED]` ersetzt; Zeitstempel, Bereich und Stufe bleiben erhalten. Der Ping-Sweep ermittelt standardmäßig das Subnetz der Standardroute. `--interface` wählt stattdessen eine Netzwerkschnittstelle, `--subnet` ein manuelles IPv4-CIDR; beide Optionen aktivieren den Sweep und sind gegenseitig exklusiv. Netze mit mehr als 254 möglichen Zielen werden übersprungen.

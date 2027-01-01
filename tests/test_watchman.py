@@ -106,6 +106,48 @@ class WatchmanTestCase(unittest.TestCase):
             interface = watchman.detect_local_interface()
         self.assertEqual(interface, ipaddress.IPv4Interface("10.30.0.15/22"))
 
+    def test_detect_named_interface_on_linux(self) -> None:
+        result = mock.Mock(stdout="2: wlan0 inet 192.168.5.12/24 brd 192.168.5.255 scope global\n")
+        with (
+            mock.patch.object(watchman.sys, "platform", "linux"),
+            mock.patch.object(watchman.subprocess, "run", return_value=result) as run,
+        ):
+            interface = watchman.detect_named_interface("wlan0")
+        self.assertEqual(interface, ipaddress.IPv4Interface("192.168.5.12/24"))
+        self.assertEqual(run.call_args.args[0][-2:], ["dev", "wlan0"])
+
+    def test_detect_named_interface_on_macos(self) -> None:
+        result = mock.Mock(
+            stdout="en0: flags=8863<UP>\n\tinet 192.168.5.12 netmask 0xffffff00 broadcast 192.168.5.255\n"
+        )
+        with (
+            mock.patch.object(watchman.sys, "platform", "darwin"),
+            mock.patch.object(watchman.subprocess, "run", return_value=result) as run,
+        ):
+            interface = watchman.detect_named_interface("en0")
+        self.assertEqual(interface, ipaddress.IPv4Interface("192.168.5.12/24"))
+        self.assertEqual(run.call_args.args[0], ["ifconfig", "en0"])
+
+    def test_detect_named_interface_on_windows(self) -> None:
+        result = mock.Mock(
+            stdout='[{"InterfaceAlias":"Wi-Fi","IPAddress":"192.168.5.12","PrefixLength":24},'
+            '{"InterfaceAlias":"Ethernet","IPAddress":"10.0.0.4","PrefixLength":8}]'
+        )
+        with (
+            mock.patch.object(watchman.sys, "platform", "win32"),
+            mock.patch.object(watchman.subprocess, "run", return_value=result),
+        ):
+            interface = watchman.detect_named_interface("Wi-Fi")
+        self.assertEqual(interface, ipaddress.IPv4Interface("192.168.5.12/24"))
+
+    def test_parse_subnet_override_requires_usable_ipv4_cidr(self) -> None:
+        self.assertEqual(
+            watchman._parse_ipv4_interface("192.168.5.0/24"),
+            ipaddress.IPv4Interface("192.168.5.0/24"),
+        )
+        self.assertIsNone(watchman._parse_ipv4_interface("2001:db8::1/64"))
+        self.assertIsNone(watchman._parse_ipv4_interface("not-a-subnet"))
+
     def test_network_check_uses_detected_subnet_for_opt_in_sweep(self) -> None:
         interface = ipaddress.IPv4Interface("192.168.10.4/23")
         with contextlib.redirect_stdout(io.StringIO()):
@@ -116,6 +158,35 @@ class WatchmanTestCase(unittest.TestCase):
             ):
                 watchman.run_network_check(ping_subnet=True)
         ping_sweep.assert_called_once_with(interface)
+
+    def test_network_check_uses_explicit_interface_for_sweep(self) -> None:
+        interface = ipaddress.IPv4Interface("192.168.10.4/23")
+        with contextlib.redirect_stdout(io.StringIO()):
+            with (
+                mock.patch.object(watchman, "detect_local_interface") as detect,
+                mock.patch.object(watchman, "ping_local_subnet") as ping_sweep,
+                mock.patch.object(watchman, "read_arp_table", return_value={}),
+            ):
+                watchman.run_network_check(ping_subnet=True, network_interface=interface)
+        detect.assert_not_called()
+        ping_sweep.assert_called_once_with(interface)
+
+    def test_subnet_cli_runs_only_network_check_with_selected_cidr(self) -> None:
+        interface = ipaddress.IPv4Interface("192.168.5.0/24")
+        with (
+            mock.patch.object(watchman.sys, "argv", ["watchman.py", "--subnet", "192.168.5.0/24"]),
+            mock.patch.object(watchman, "run_network_check", return_value=(0, 0)) as network_check,
+            mock.patch.object(watchman, "run_file_checks") as file_check,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            result = watchman.main()
+        self.assertEqual(result, 0)
+        network_check.assert_called_once_with(
+            ping_subnet=True,
+            reset=False,
+            network_interface=interface,
+        )
+        file_check.assert_not_called()
 
     def test_ping_sweep_skips_subnets_above_target_limit(self) -> None:
         interface = ipaddress.IPv4Interface("10.0.0.1/8")
