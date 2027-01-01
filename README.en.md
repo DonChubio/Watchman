@@ -25,7 +25,7 @@ On startup, a formatted **language selection menu** lets you pick `Deutsch` or `
 - **`[2]` File Tracker** – checks **file size & modification time** *(fast cache pre-check)* plus **SHA-256 hashes** across one or more folders and reports modified, new, or deleted files. *(Actions: `[R]` Scan, `[O]` Folders, `[G]` Ignore patterns, `[X]` Reset baseline)*
 - **`[3]` Full Check** – runs both checks together. *(Actions: `[R]` Scan again, `[P]` Ping, `[O]` Folders)*
 - **`[4]` Live Watch** – keeps checking every *N* seconds *(switch tabs anytime via `1–6`/`←`/`→`; `Ctrl+C` returns to the menu in interactive mode)*.
-- **`[5]` Settings** – folders (`[O]`), ping sweep (`[P]`), live interval (`[I]`), ignore patterns (`[G]`), file limit (`[L]`), live notifications (`[A]`), language toggle (`[T]`), baseline reset (`[X]`), and fire banner (`[B]`). Settings persist automatically in SQLite (`watchman.db`).
+- **`[5]` Settings** – folders (`[O]`), ping sweep (`[P]`), scan target (`[N]`: automatic, interface, or IPv4 CIDR), live interval (`[I]`), ignore patterns (`[G]`), file limit (`[L]`), live notifications (`[A]`), language toggle (`[T]`), baseline reset (`[X]`), and fire banner (`[B]`). Settings persist automatically in SQLite (`watchman.db`).
 - **`[6]` History** – logs alerts, IP changes, and file events with timestamps. *(Actions: `[F]` Filter, `[S]` Search, `[E]` Export MD/JSON/CSV, `[R]` Refresh, `[C]` Clear)*
 - **`[0]` Exit** – cleanly restores the normal terminal screen.
 
@@ -54,4 +54,4 @@ python3 -m unittest discover -s tests -v
 
 Use only on your own network and your own directories. Baselines and event logs are stored transaction-safely in SQLite (`watchman.db`, Python stdlib `sqlite3`); any existing legacy files (`known_devices.json`, `file_baseline.json`, `watchman_events.jsonl`) are migrated automatically on first run. The database and default exports (`watchman.db*`, `watchman_export_*`) stay local and are excluded via `.gitignore`.
 
-`--redact` replaces exported event messages with `[REDACTED]` while keeping timestamps, scope, and level. The optional ping sweep detects the default-route subnet by default. `--interface` selects a specific network interface, while `--subnet` accepts a manual IPv4 CIDR; either option enables the sweep and they are mutually exclusive. Networks with more than 254 possible targets are skipped.
+`--redact` replaces exported event messages with `[REDACTED]` while keeping timestamps, scope, and level. The scan target (automatic, interface, or CIDR) is persisted in Settings. `--interface` and `--subnet` override the saved target for the current invocation only. If a saved interface is unavailable, Watchman warns and falls back to automatic detection. Networks with more than 254 possible targets are skipped.
