@@ -73,6 +73,76 @@ class WatchmanTestCase(unittest.TestCase):
             parsed,
             {"aa:0b:cc:dd:ee:01": {"ip": "192.168.1.1", "hostname": "router.local"}},
         )
+        self.assertEqual(
+            watchman.parse_arp_output("192.168.1.1 aa-bb-cc-dd-ee-01 dynamic"),
+            {"aa:bb:cc:dd:ee:01": {"ip": "192.168.1.1", "hostname": ""}},
+        )
+
+    def test_read_arp_table_distinguishes_empty_success_from_command_failure(self) -> None:
+        with (
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            mock.patch.object(
+                watchman.subprocess,
+                "run",
+                return_value=mock.Mock(returncode=0, stdout="", stderr=""),
+            ),
+        ):
+            devices, status = watchman.read_arp_table()
+        self.assertEqual(devices, {})
+        self.assertEqual(status, "success")
+        self.assertNotIn("fehlgeschlagen", output.getvalue())
+
+        with (
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            mock.patch.object(
+                watchman.subprocess,
+                "run",
+                return_value=mock.Mock(returncode=1, stdout="", stderr="permission denied"),
+            ),
+        ):
+            devices, status = watchman.read_arp_table()
+        self.assertEqual(devices, {})
+        self.assertEqual(status, "failed")
+        self.assertIn("permission denied", output.getvalue())
+
+        with (
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            mock.patch.object(
+                watchman.subprocess,
+                "run",
+                return_value=mock.Mock(returncode=0, stdout="unexpected arp output", stderr=""),
+            ),
+        ):
+            devices, status = watchman.read_arp_table()
+        self.assertEqual(devices, {})
+        self.assertEqual(status, "unsupported")
+        self.assertIn("nicht erkannt", output.getvalue())
+
+        with mock.patch.object(
+            watchman.subprocess,
+            "run",
+            return_value=mock.Mock(
+                returncode=0,
+                stdout="Interface: 192.168.1.2\nInternet Address      Physical Address      Type\n",
+                stderr="",
+            ),
+        ):
+            devices, status = watchman.read_arp_table()
+        self.assertEqual(devices, {})
+        self.assertEqual(status, "success")
+
+        with mock.patch.object(
+            watchman.subprocess,
+            "run",
+            return_value=mock.Mock(
+                returncode=0,
+                stdout="? (192.168.1.25) at (incomplete) on en0\n",
+                stderr="",
+            ),
+        ):
+            devices, status = watchman.read_arp_table()
+        self.assertEqual(devices, {})
+        self.assertEqual(status, "success")
 
     def test_detect_default_route_subnet_on_linux(self) -> None:
         results = [
@@ -186,7 +256,7 @@ class WatchmanTestCase(unittest.TestCase):
             with (
                 mock.patch.object(watchman, "detect_local_interface", return_value=interface),
                 mock.patch.object(watchman, "ping_local_subnet") as ping_sweep,
-                mock.patch.object(watchman, "read_arp_table", return_value={}),
+                mock.patch.object(watchman, "read_arp_table", return_value=({}, "success")),
             ):
                 watchman.run_network_check(ping_subnet=True)
         ping_sweep.assert_called_once_with(interface)
@@ -197,7 +267,7 @@ class WatchmanTestCase(unittest.TestCase):
             with (
                 mock.patch.object(watchman, "detect_local_interface") as detect,
                 mock.patch.object(watchman, "ping_local_subnet") as ping_sweep,
-                mock.patch.object(watchman, "read_arp_table", return_value={}),
+                mock.patch.object(watchman, "read_arp_table", return_value=({}, "success")),
             ):
                 watchman.run_network_check(ping_subnet=True, network_interface=interface)
         detect.assert_not_called()
@@ -209,7 +279,7 @@ class WatchmanTestCase(unittest.TestCase):
             with (
                 mock.patch.object(watchman, "resolve_network_target", return_value=(interface, "subnet")),
                 mock.patch.object(watchman, "ping_local_subnet", return_value=False),
-                mock.patch.object(watchman, "read_arp_table", return_value={}),
+                mock.patch.object(watchman, "read_arp_table", return_value=({}, "success")),
             ):
                 watchman.run_network_check(
                     ping_subnet=True,
@@ -220,9 +290,21 @@ class WatchmanTestCase(unittest.TestCase):
         self.assertEqual(len(scans), 1)
         self.assertIn("192.168.10.0/23", scans[0]["message"])
         self.assertIn("übersprungen", scans[0]["message"])
+        self.assertIn("ARP erfolgreich", scans[0]["message"])
         self.assertIn("Geräte 0", scans[0]["message"])
         self.assertIn("neu 0", scans[0]["message"])
         self.assertEqual(watchman.load_history_events(kind="network"), scans)
+
+    def test_network_check_records_arp_failure_without_reporting_empty_table(self) -> None:
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            with mock.patch.object(watchman, "read_arp_table", return_value=({}, "failed")):
+                result = watchman.run_network_check(ping_subnet=False)
+        self.assertNotIn("Keine Geräte in der ARP-Tabelle gefunden.", output.getvalue())
+        self.assertEqual(result.arp_status, "failed")
+        self.assertTrue(result.failed)
+        scans = watchman.load_network_scan_events()
+        self.assertEqual(len(scans), 1)
+        self.assertIn("ARP fehlgeschlagen", scans[0]["message"])
 
     def test_network_scan_history_retention_and_clear(self) -> None:
         with mock.patch.object(watchman, "MAX_NETWORK_SCANS", 2):
@@ -231,6 +313,7 @@ class WatchmanTestCase(unittest.TestCase):
                     f"192.168.{idx}.0/24",
                     "subnet",
                     "completed",
+                    "success",
                     active_devices=idx + 1,
                     new_devices=idx,
                 )
@@ -242,6 +325,31 @@ class WatchmanTestCase(unittest.TestCase):
         watchman.clear_events_file()
         self.assertEqual(watchman.count_history_entries(), 0)
 
+    def test_network_scan_history_migrates_legacy_table_with_unknown_arp_status(self) -> None:
+        with sqlite3.connect(watchman.DB_FILE) as conn:
+            conn.execute(
+                """
+                CREATE TABLE network_scans (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    selection TEXT NOT NULL,
+                    sweep_status TEXT NOT NULL,
+                    active_devices INTEGER NOT NULL,
+                    new_devices INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO network_scans "
+                "(timestamp, target, selection, sweep_status, active_devices, new_devices) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                ("2027-01-01 10:00:00", "192.168.1.0/24", "subnet", "completed", 2, 0),
+            )
+        scans = watchman.load_network_scan_events()
+        self.assertEqual(len(scans), 1)
+        self.assertIn("ARP unbekannt", scans[0]["message"])
+
     def test_subnet_cli_runs_only_network_check_with_selected_cidr(self) -> None:
         interface = ipaddress.IPv4Interface("192.168.5.0/24")
         with (
@@ -251,7 +359,11 @@ class WatchmanTestCase(unittest.TestCase):
                 "load_settings",
                 return_value={"network_target_mode": "interface", "network_target_value": "eth0"},
             ),
-            mock.patch.object(watchman, "run_network_check", return_value=(0, 0)) as network_check,
+            mock.patch.object(
+                watchman,
+                "run_network_check",
+                return_value=watchman.NetworkCheckResult(0, 0, "success", "disabled"),
+            ) as network_check,
             mock.patch.object(watchman, "run_file_checks") as file_check,
             contextlib.redirect_stdout(io.StringIO()),
         ):
@@ -277,7 +389,11 @@ class WatchmanTestCase(unittest.TestCase):
                     "network_target_value": "10.8.0.0/24",
                 },
             ),
-            mock.patch.object(watchman, "run_network_check", return_value=(0, 0)) as network_check,
+            mock.patch.object(
+                watchman,
+                "run_network_check",
+                return_value=watchman.NetworkCheckResult(0, 0, "success", "disabled"),
+            ) as network_check,
             mock.patch.object(watchman, "run_file_checks") as file_check,
             contextlib.redirect_stdout(io.StringIO()),
         ):
@@ -290,6 +406,30 @@ class WatchmanTestCase(unittest.TestCase):
             network_target_value="10.8.0.0/24",
         )
         file_check.assert_not_called()
+
+    def test_network_cli_json_reports_status_and_returns_nonzero_on_failure(self) -> None:
+        with (
+            mock.patch.object(watchman.sys, "argv", ["watchman.py", "--network", "--json"]),
+            mock.patch.object(watchman, "load_settings", return_value={}),
+            mock.patch.object(
+                watchman,
+                "run_network_check",
+                return_value=watchman.NetworkCheckResult(0, 0, "failed", "disabled"),
+            ),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            result = watchman.main()
+        payload = json.loads(output.getvalue())
+        self.assertEqual(result, 1)
+        self.assertEqual(
+            payload["network"],
+            {
+                "active_devices": 0,
+                "new_devices": 0,
+                "arp_status": "failed",
+                "sweep_status": "disabled",
+            },
+        )
 
     def test_ping_sweep_skips_subnets_above_target_limit(self) -> None:
         interface = ipaddress.IPv4Interface("10.0.0.1/8")
@@ -411,23 +551,36 @@ class WatchmanTestCase(unittest.TestCase):
         self.assertIsNone(watchman.load_folder_baseline(str(fresh.resolve())))
 
     def test_network_alerts_persist_and_aliases_survive_reset(self) -> None:
-        watchman.read_arp_table = lambda: {"aa:bb:cc:dd:ee:01": {"ip": "192.168.1.1", "hostname": "fritz.box"}}
+        watchman.read_arp_table = lambda: (
+            {"aa:bb:cc:dd:ee:01": {"ip": "192.168.1.1", "hostname": "fritz.box"}},
+            "success",
+        )
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(watchman.run_network_check(False), (1, 0))
+            self.assertEqual(
+                watchman.run_network_check(False),
+                watchman.NetworkCheckResult(1, 0, "success", "disabled"),
+            )
         watchman.upsert_device("aa:bb:cc:dd:ee:01", "192.168.1.1", "fritz.box", "Router")
 
-        watchman.read_arp_table = lambda: {
-            "aa:bb:cc:dd:ee:01": {"ip": "192.168.1.1", "hostname": "fritz.box"},
-            "aa:bb:cc:dd:ee:02": {"ip": "192.168.1.42", "hostname": "guest"},
-        }
+        watchman.read_arp_table = lambda: (
+            {
+                "aa:bb:cc:dd:ee:01": {"ip": "192.168.1.1", "hostname": "fritz.box"},
+                "aa:bb:cc:dd:ee:02": {"ip": "192.168.1.42", "hostname": "guest"},
+            },
+            "success",
+        )
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(watchman.run_network_check(False), (2, 1))
-            self.assertEqual(watchman.run_network_check(False), (2, 1))
+            expected = watchman.NetworkCheckResult(2, 1, "success", "disabled")
+            self.assertEqual(watchman.run_network_check(False), expected)
+            self.assertEqual(watchman.run_network_check(False), expected)
         alerts = watchman.load_events(kind="network", alerts_only=True)
         self.assertEqual(len(alerts), 1)
 
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(watchman.run_network_check(False, reset=True), (2, 0))
+            self.assertEqual(
+                watchman.run_network_check(False, reset=True),
+                watchman.NetworkCheckResult(2, 0, "success", "disabled"),
+            )
         self.assertEqual(watchman.load_devices()["aa:bb:cc:dd:ee:01"]["alias"], "Router")
 
     def test_settings_persistence_and_event_search(self) -> None:
