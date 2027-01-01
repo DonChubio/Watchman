@@ -1,0 +1,2020 @@
+#!/usr/bin/env python3
+"""
+Watchman: Interaktiver Heimnetz- & Dateiänderungs-Wächter
+------------------------------------------------------------
+Kombiniert zwei praktische Sicherheits-Checks mit dynamischen Terminal-Menüs
+(jeder Menüpunkt öffnet einen eigenen, aufgeräumten Bildschirm – ohne Extra-Installationen):
+
+1. Heimnetz-Geräte-Check  -> Zeigt bekannte & NEUE Geräte im WLAN/LAN (ARP-Tabelle).
+2. Dateiänderungs-Tracker -> Prüft SHA-256-Fingerabdrücke geänderter/neuer/gelöschter Dateien.
+3. Live-Überwachung       -> Läuft auf Wunsch dauerhaft in einem festen Intervall weiter.
+
+Wichtig: Nur in deinem eigenen Netzwerk und für eigene Ordner nutzen.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import contextlib
+import csv
+import fnmatch
+import hashlib
+import io
+import ipaddress
+import json
+import os
+import random
+import re
+import select
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+try:
+    import termios
+    import tty
+except ImportError:  # Windows-Fallback
+    termios = None
+    tty = None
+
+BASE_DIR = Path(__file__).resolve().parent
+DB_FILE = BASE_DIR / "watchman.db"
+DEVICES_FILE = BASE_DIR / "known_devices.json"
+BASELINE_FILE = BASE_DIR / "file_baseline.json"
+EVENTS_FILE = BASE_DIR / "watchman_events.jsonl"
+
+IGNORE_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv"}
+IGNORE_FILES = {
+    ".DS_Store",
+    DB_FILE.name,
+    f"{DB_FILE.name}-wal",
+    f"{DB_FILE.name}-shm",
+    f"{DB_FILE.name}-journal",
+    DEVICES_FILE.name,
+    BASELINE_FILE.name,
+    EVENTS_FILE.name,
+}
+MAX_FILES = 500
+MAX_EVENTS = 500
+
+# Merkt sich, welche DB-Datei bereits initialisiert wurde
+_INITIALIZED_DBS: set[Path] = set()
+
+# Aktive Alarm-Schlüssel pro Sitzung (verhindert Log-Spam bei unbestätigten Alarmen)
+_ACTIVE_EVENT_KEYS: set[str] = set()
+
+# Sprache (de / en)
+_LANG = "de"
+_NOTIFICATIONS_ENABLED = False
+
+
+def set_language(lang: str) -> None:
+    global _LANG
+    _LANG = "en" if str(lang).lower().startswith("en") else "de"
+
+
+def set_notifications_enabled(enabled: bool) -> None:
+    global _NOTIFICATIONS_ENABLED
+    _NOTIFICATIONS_ENABLED = bool(enabled)
+
+
+def tr(de: str, en: str) -> str:
+    return en if _LANG == "en" else de
+
+
+def send_notification(title: str, message: str) -> bool:
+    """Sendet eine native macOS-Systemmitteilung (ohne externe Pakete) oder Terminal-Ton."""
+    if not _NOTIFICATIONS_ENABLED:
+        return False
+    if sys.platform == "darwin":
+        safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
+        safe_msg = message.replace("\\", "\\\\").replace('"', '\\"')
+        script = f'display notification "{safe_msg}" with title "{safe_title}"'
+        try:
+            subprocess.run(
+                ["osascript", "-e", script],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+            return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if sys.stdout.isatty():
+        sys.stdout.write("\a")
+        sys.stdout.flush()
+    return False
+
+# Farben & Terminal-Steuerung (nur in echten Terminals und ohne NO_COLOR)
+USE_COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+RESET = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+CYAN = "\033[38;5;45m"
+BLUE = "\033[38;5;39m"
+GREEN = "\033[38;5;42m"
+GOLD = "\033[38;5;220m"
+RED = "\033[1;38;5;196m"
+
+BANNER_LINES = (
+    "██╗    ██╗ █████╗ ████████╗ ██████╗██╗  ██╗███╗   ███╗ █████╗ ███╗   ██╗",
+    "██║    ██║██╔══██╗╚══██╔══╝██╔════╝██║  ██║████╗ ████║██╔══██╗████╗  ██║",
+    "██║ █╗ ██║███████║   ██║   ██║     ███████║██╔████╔██║███████║██╔██╗ ██║",
+    "██║███╗██║██╔══██║   ██║   ██║     ██╔══██║██║╚██╔╝██║██╔══██║██║╚██╗██║",
+    "╚███╔███╔╝██║  ██║   ██║   ╚██████╗██║  ██║██║ ╚═╝ ██║██║  ██║██║ ╚████║",
+    " ╚══╝╚══╝ ╚═╝  ╚═╝   ╚═╝    ╚═════╝╚═╝  ╚═╝╚═╝     ╚═╝╚═╝  ╚═╝╚═╝  ╚═══╝",
+)
+
+# 256-Farben-Feuerpalette: Dunkelrot -> Rot -> Orange -> Gelb -> Weißglut
+FIRE_PALETTE = (52, 88, 124, 160, 196, 202, 208, 214, 220, 226, 229, 231)
+FIRE_GLYPHS = (" ", "░", "▒", "▓", "█")
+
+
+def style(text: str, code: str) -> str:
+    return f"{code}{text}{RESET}" if USE_COLOR and code else text
+
+
+def clear_screen() -> None:
+    """Öffnet einen frischen Bildschirm im Terminal."""
+    if sys.stdout.isatty():
+        sys.stdout.write("\033[2J\033[H")
+        sys.stdout.flush()
+
+
+def enter_alt_screen() -> None:
+    """Wechselt in einen eigenen Vollbild-Puffer (lässt den alten Verlauf unberührt)."""
+    if sys.stdout.isatty():
+        sys.stdout.write("\033[?1049h\033[2J\033[H")
+        sys.stdout.flush()
+
+
+def exit_alt_screen() -> None:
+    """Kehrt beim Beenden sauber zur normalen Terminal-Ansicht zurück."""
+    if sys.stdout.isatty():
+        sys.stdout.write("\033[?25h\033[?1049l")
+        sys.stdout.flush()
+
+
+def _step_fire_grid(heat: list[list[int]], flame_intensity: float) -> None:
+    """Propagiert die Hitze wie bei einem klassischen DOOM-Feuereffekt nach oben."""
+    rows = len(heat)
+    cols = len(heat[0])
+    max_heat = len(FIRE_PALETTE) - 1
+
+    # Glutquelle am unteren Rand dynamisch befeuern
+    bottom = heat[-1]
+    for c in range(cols):
+        if flame_intensity <= 0.0:
+            bottom[c] = max(0, bottom[c] - random.randint(1, 3))
+        else:
+            target = int(max_heat * flame_intensity)
+            bottom[c] = max(0, min(max_heat, target - random.randint(0, 2)))
+
+    # Hitze mit leichtem Flackern und Abkühlung nach oben ziehen
+    for r in range(rows - 1):
+        for c in range(cols):
+            src_c = min(cols - 1, max(0, c + random.randint(-1, 1)))
+            cooling = random.choice((0, 1, 1, 2, 2))
+            heat[r][c] = max(0, heat[r + 1][src_c] - cooling)
+
+
+def _fire_ansi(heat_value: int) -> str:
+    idx = max(0, min(len(FIRE_PALETTE) - 1, heat_value))
+    return f"\033[1;38;5;{FIRE_PALETTE[idx]}m"
+
+
+def _render_banner_frame(heat: list[list[int]], progress: float, status_text: str) -> str:
+    """Rendert einen Frame des WATCHMAN-Banners mit Feuer-/Flammeneffekt."""
+    banner_height = len(BANNER_LINES)
+    total_rows = len(heat)
+    flame_top_rows = total_rows - banner_height
+    width = len(heat[0])
+    max_heat = len(FIRE_PALETTE) - 1
+    rows: list[str] = [""]
+
+    for r in range(total_rows):
+        heat_row = heat[r]
+        if r < flame_top_rows:
+            # Züngelnde Flammen oberhalb des Schriftzugs
+            chars: list[str] = []
+            for c in range(width):
+                h = heat_row[c]
+                if h <= 1:
+                    chars.append(" ")
+                elif not USE_COLOR:
+                    g_idx = min(len(FIRE_GLYPHS) - 1, int((h / max_heat) * len(FIRE_GLYPHS)))
+                    chars.append(FIRE_GLYPHS[g_idx])
+                else:
+                    g_idx = min(len(FIRE_GLYPHS) - 1, 1 + int((h / max_heat) * (len(FIRE_GLYPHS) - 2)))
+                    chars.append(f"{_fire_ansi(h)}{FIRE_GLYPHS[g_idx]}")
+            rows.append("  " + "".join(chars) + (RESET if USE_COLOR else ""))
+        else:
+            # WATCHMAN-Buchstaben von unten nach oben mit Glutverlauf durchfärben
+            text_idx = r - flame_top_rows
+            line = BANNER_LINES[text_idx].ljust(width)
+            chars = []
+            for c, ch in enumerate(line):
+                h = heat_row[c]
+                if ch == " ":
+                    # Zwischen den Buchstaben nur vereinzelte Funken zulassen
+                    if h >= 10 and USE_COLOR and random.random() < 0.25:
+                        chars.append(f"{_fire_ansi(h - 4)}·")
+                    else:
+                        chars.append(" ")
+                elif not USE_COLOR:
+                    chars.append(ch)
+                else:
+                    # Buchstaben bleiben immer gut lesbar (mindestens tiefrot/orange)
+                    boost = int((text_idx / max(1, banner_height - 1)) * 5)
+                    letter_heat = max(3, min(max_heat, h + boost))
+                    chars.append(f"{_fire_ansi(letter_heat)}{ch}")
+            rows.append("  " + "".join(chars) + (RESET if USE_COLOR else ""))
+
+    bar_width = 36
+    filled = max(0, min(bar_width, int(round(bar_width * progress))))
+    bar = style("━" * filled, "\033[1;38;5;208m") + style("─" * (bar_width - filled), DIM)
+    subtitle = style(
+        tr("HEIMNETZ- & DATEIÄNDERUNGS-WÄCHTER", "HOME NETWORK & FILE INTEGRITY WATCHER"),
+        "\033[1;38;5;220m",
+    )
+    rows.append("")
+    rows.append(f"  {subtitle}")
+    rows.append(f"  {bar}  {status_text}")
+    return "\n".join(rows) + "\n"
+
+
+def play_animated_banner() -> None:
+    """Spielt beim Start im Terminal ein animiertes WATCHMAN-Feuer-Banner ab."""
+    if not sys.stdout.isatty():
+        return
+    width = max(len(line) for line in BANNER_LINES)
+    flame_top_rows = 4
+    total_rows = flame_top_rows + len(BANNER_LINES)
+    heat = [[0] * width for _ in range(total_rows)]
+
+    sys.stdout.write("\033[?25l\033[2J\033[H")
+    sys.stdout.flush()
+    try:
+        frames = 42
+        for frame_idx in range(frames):
+            progress = (frame_idx + 1) / frames
+            if frame_idx < 8:
+                # Flammen entfachen schnell von unten
+                intensity = 0.45 + 0.55 * (frame_idx / 8)
+                status = style(tr("Entfache Wächter...", "Igniting watcher..."), DIM)
+            elif frame_idx < frames - 8:
+                # Volles Feuer
+                intensity = 1.0
+                status = style(tr("Prüfe Umgebung...", "Checking environment..."), DIM)
+            else:
+                # Kurz vor dem Menü sanft abglimmen
+                cool_step = (frame_idx - (frames - 8)) / 8
+                intensity = max(0.35, 1.0 - 0.55 * cool_step)
+                status = f"{style('●', GREEN)} {style(tr('System bereit', 'System ready'), GREEN)}"
+
+            _step_fire_grid(heat, intensity)
+            frame = _render_banner_frame(heat, progress, status)
+            sys.stdout.write("\033[H" + frame)
+            sys.stdout.flush()
+            time.sleep(0.055)
+
+        time.sleep(0.25)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sys.stdout.write("\033[?25h")
+        sys.stdout.flush()
+
+
+def draw_header(screen_title: str, subtitle: str = "") -> None:
+    """Zeichnet den einheitlichen oberen Balken jedes Bildschirms."""
+    print(style("╔══════════════════════════════════════════════════════════╗", CYAN))
+    label = f"  WATCHMAN  ·  {screen_title}"
+    pad = max(0, 58 - len(label))
+    print(f"{style('║', CYAN)}{style(label, BOLD + CYAN)}{' ' * pad}{style('║', CYAN)}")
+    if subtitle:
+        sub = f"  {subtitle[:54]}"
+        sub_pad = max(0, 58 - len(sub))
+        print(f"{style('║', CYAN)}{style(sub, DIM)}{' ' * sub_pad}{style('║', CYAN)}")
+    print(style("╚══════════════════════════════════════════════════════════╝", CYAN))
+    print()
+
+
+def wait_for_enter(prompt: str | None = None) -> None:
+    text = prompt if prompt is not None else tr("Enter drücken für das Hauptmenü...", "Press Enter for main menu...")
+    try:
+        input(style(f"\n  ╰─▸ {text}", DIM))
+    except (EOFError, KeyboardInterrupt):
+        print()
+
+
+def load_json(path: Path, default):
+    if not path.exists():
+        return default
+    try:
+        with path.open("r", encoding="utf-8") as file:
+            return json.load(file)
+    except (json.JSONDecodeError, OSError) as error:
+        print(
+            style(
+                tr(
+                    f"  Hinweis: Konnte {path.name} nicht lesen ({error}) – starte frisch.",
+                    f"  Note: Could not read {path.name} ({error}) – starting fresh.",
+                ),
+                GOLD,
+            )
+        )
+        return default
+
+
+def save_json(path: Path, data) -> None:
+    tmp_path = path.with_suffix(f"{path.suffix}.tmp")
+    try:
+        with tmp_path.open("w", encoding="utf-8") as file:
+            json.dump(data, file, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, path)
+    except OSError:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _open_db() -> sqlite3.Connection:
+    """Öffnet die lokale SQLite-Datenbank (WAL-Modus) und legt das Schema bei Bedarf an."""
+    DB_FILE.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(DB_FILE), timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    if DB_FILE not in _INITIALIZED_DBS:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS devices (
+                mac TEXT PRIMARY KEY,
+                ip TEXT NOT NULL DEFAULT '',
+                hostname TEXT NOT NULL DEFAULT '',
+                alias TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS baseline_folders (
+                folder TEXT PRIMARY KEY,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS file_baselines (
+                folder TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                size INTEGER NOT NULL DEFAULT -1,
+                mtime_ns INTEGER NOT NULL DEFAULT -1,
+                PRIMARY KEY (folder, rel_path)
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                level TEXT NOT NULL,
+                message TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_events_kind_level ON events (kind, level, id);
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            """
+        )
+        _INITIALIZED_DBS.add(DB_FILE)
+        _migrate_legacy_json(conn)
+    return conn
+
+
+def _migrate_legacy_json(conn: sqlite3.Connection) -> None:
+    """Übernimmt vorhandene JSON/JSONL-Altdateien einmalig in leere SQLite-Tabellen."""
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    # 1. Geräte
+    if DEVICES_FILE.exists() and conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0] == 0:
+        legacy_devices = load_json(DEVICES_FILE, {})
+        if isinstance(legacy_devices, dict):
+            rows = []
+            for mac, info in legacy_devices.items():
+                if isinstance(info, dict):
+                    rows.append((
+                        str(mac),
+                        str(info.get("ip", "")),
+                        str(info.get("hostname", "")),
+                        str(info.get("alias", "")),
+                    ))
+            if rows:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO devices (mac, ip, hostname, alias) VALUES (?, ?, ?, ?)",
+                    rows,
+                )
+    # 2. Datei-Baselines
+    if BASELINE_FILE.exists() and conn.execute("SELECT COUNT(*) FROM baseline_folders").fetchone()[0] == 0:
+        legacy_base = load_json(BASELINE_FILE, {})
+        if isinstance(legacy_base, dict):
+            for folder_key, entries in legacy_base.items():
+                if not isinstance(entries, dict):
+                    continue
+                conn.execute(
+                    "INSERT OR REPLACE INTO baseline_folders (folder, updated_at) VALUES (?, ?)",
+                    (str(folder_key), now),
+                )
+                file_rows = []
+                for rel_path, val in entries.items():
+                    norm = _normalize_baseline_entry(val)
+                    if norm is not None:
+                        file_rows.append((
+                            str(folder_key),
+                            str(rel_path),
+                            str(norm["sha256"]),
+                            int(norm["size"]),
+                            int(norm["mtime_ns"]),
+                        ))
+                if file_rows:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO file_baselines (folder, rel_path, sha256, size, mtime_ns) VALUES (?, ?, ?, ?, ?)",
+                        file_rows,
+                    )
+    # 3. Ereignis-Log
+    if EVENTS_FILE.exists() and conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0:
+        event_rows = []
+        try:
+            with EVENTS_FILE.open("r", encoding="utf-8") as file:
+                for line in file:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        item = json.loads(line)
+                        if isinstance(item, dict):
+                            event_rows.append((
+                                str(item.get("timestamp", now)),
+                                str(item.get("kind", "system")),
+                                str(item.get("level", "info")),
+                                str(item.get("message", "")),
+                            ))
+                    except json.JSONDecodeError:
+                        continue
+        except OSError:
+            event_rows = []
+        if event_rows:
+            conn.executemany(
+                "INSERT INTO events (timestamp, kind, level, message) VALUES (?, ?, ?, ?)",
+                event_rows[-MAX_EVENTS:],
+            )
+    conn.commit()
+
+
+def load_devices() -> dict[str, dict[str, str]]:
+    try:
+        with _open_db() as conn:
+            rows = conn.execute("SELECT mac, ip, hostname, alias FROM devices").fetchall()
+    except sqlite3.Error:
+        return {}
+    result: dict[str, dict[str, str]] = {}
+    for row in rows:
+        entry: dict[str, str] = {"ip": row["ip"], "hostname": row["hostname"]}
+        if row["alias"]:
+            entry["alias"] = row["alias"]
+        result[row["mac"]] = entry
+    return result
+
+
+def save_devices(devices: dict[str, dict[str, str]]) -> None:
+    with _open_db() as conn:
+        conn.execute("DELETE FROM devices")
+        rows = [
+            (mac, str(info.get("ip", "")), str(info.get("hostname", "")), str(info.get("alias", "")))
+            for mac, info in devices.items()
+        ]
+        if rows:
+            conn.executemany(
+                "INSERT OR REPLACE INTO devices (mac, ip, hostname, alias) VALUES (?, ?, ?, ?)",
+                rows,
+            )
+
+
+def upsert_device(mac: str, ip: str, hostname: str, alias: str = "") -> None:
+    with _open_db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO devices (mac, ip, hostname, alias) VALUES (?, ?, ?, ?)",
+            (mac, ip, hostname, alias),
+        )
+
+
+def load_folder_baseline(folder_key: str) -> dict[str, dict[str, int | str]] | None:
+    """Gibt None zurück, wenn der Ordner noch nie erfasst wurde, {} bei leerem Ordner."""
+    try:
+        with _open_db() as conn:
+            tracked = conn.execute(
+                "SELECT 1 FROM baseline_folders WHERE folder = ?",
+                (folder_key,),
+            ).fetchone()
+            if tracked is None:
+                return None
+            rows = conn.execute(
+                "SELECT rel_path, sha256, size, mtime_ns FROM file_baselines WHERE folder = ?",
+                (folder_key,),
+            ).fetchall()
+    except sqlite3.Error:
+        return None
+    return {
+        row["rel_path"]: {
+            "sha256": row["sha256"],
+            "size": int(row["size"]),
+            "mtime_ns": int(row["mtime_ns"]),
+        }
+        for row in rows
+    }
+
+
+def save_folder_baseline(folder_key: str, entries: dict[str, dict[str, int | str]]) -> None:
+    """Speichert die Baseline genau eines Ordners transaktionssicher in SQLite."""
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with _open_db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO baseline_folders (folder, updated_at) VALUES (?, ?)",
+            (folder_key, now),
+        )
+        conn.execute("DELETE FROM file_baselines WHERE folder = ?", (folder_key,))
+        rows = [
+            (folder_key, rel_path, str(meta["sha256"]), int(meta["size"]), int(meta["mtime_ns"]))
+            for rel_path, meta in entries.items()
+        ]
+        if rows:
+            conn.executemany(
+                "INSERT INTO file_baselines (folder, rel_path, sha256, size, mtime_ns) VALUES (?, ?, ?, ?, ?)",
+                rows,
+            )
+
+
+def load_settings() -> dict[str, object]:
+    """Lädt gespeicherte Sitzungseinstellungen aus SQLite."""
+    try:
+        with _open_db() as conn:
+            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+    except sqlite3.Error:
+        return {}
+    result: dict[str, object] = {}
+    for row in rows:
+        try:
+            result[row["key"]] = json.loads(row["value"])
+        except json.JSONDecodeError:
+            continue
+    return result
+
+
+def save_settings(state: dict) -> None:
+    """Speichert aktuelle Einstellungen dauerhaft in der SQLite-Tabelle `settings`."""
+    payload = {
+        "lang": _LANG,
+        "watch_dirs": [str(p) for p in state.get("watch_dirs", [])],
+        "ping_subnet": bool(state.get("ping_subnet", False)),
+        "interval": int(state.get("interval", 30)),
+        "ignore_patterns": list(state.get("ignore_patterns", [])),
+        "max_files": int(state.get("max_files", MAX_FILES)),
+        "notifications": bool(state.get("notifications", False)),
+    }
+    try:
+        with _open_db() as conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                [(key, json.dumps(val, ensure_ascii=False)) for key, val in payload.items()],
+            )
+    except sqlite3.Error:
+        pass
+
+
+def count_events() -> int:
+    try:
+        with _open_db() as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+    except sqlite3.Error:
+        return 0
+
+
+def load_events(
+    limit: int | None = None,
+    kind: str | None = None,
+    alerts_only: bool = False,
+    search: str = "",
+) -> list[dict[str, str]]:
+    """Lädt gespeicherte Ereignisse per SQL (älteste zuerst; optional gefiltert/durchsucht)."""
+    clauses: list[str] = []
+    params: list[object] = []
+    if alerts_only:
+        clauses.append("level IN ('alert', 'warn')")
+    elif kind:
+        clauses.append("kind = ?")
+        params.append(kind)
+    query_text = search.strip()
+    if query_text:
+        clauses.append("message LIKE ? COLLATE NOCASE")
+        params.append(f"%{query_text}%")
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    try:
+        with _open_db() as conn:
+            if limit is not None:
+                rows = conn.execute(
+                    f"SELECT timestamp, kind, level, message FROM events {where} ORDER BY id DESC LIMIT ?",
+                    (*params, limit),
+                ).fetchall()
+                rows = list(reversed(rows))
+            else:
+                rows = conn.execute(
+                    f"SELECT timestamp, kind, level, message FROM events {where} ORDER BY id ASC",
+                    params,
+                ).fetchall()
+    except sqlite3.Error:
+        return []
+    return [
+        {
+            "timestamp": row["timestamp"],
+            "kind": row["kind"],
+            "level": row["level"],
+            "message": row["message"],
+        }
+        for row in rows
+    ]
+
+
+def record_event(kind: str, level: str, message: str, event_key: str | None = None) -> None:
+    """Protokolliert ein Ereignis atomar in SQLite und benachrichtigt bei neuen Alarmen."""
+    if event_key is not None:
+        if event_key in _ACTIVE_EVENT_KEYS:
+            return
+        _ACTIVE_EVENT_KEYS.add(event_key)
+
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        with _open_db() as conn:
+            conn.execute(
+                "INSERT INTO events (timestamp, kind, level, message) VALUES (?, ?, ?, ?)",
+                (timestamp, kind, level, message),
+            )
+            conn.execute(
+                "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT ?)",
+                (MAX_EVENTS,),
+            )
+    except sqlite3.Error:
+        pass
+
+    if level in ("alert", "warn"):
+        title = tr("Watchman Alarm", "Watchman Alert") if level == "alert" else tr("Watchman Hinweis", "Watchman Warning")
+        send_notification(title, message)
+
+
+def clear_event_keys(prefix: str) -> None:
+    for key in list(_ACTIVE_EVENT_KEYS):
+        if key.startswith(prefix):
+            _ACTIVE_EVENT_KEYS.discard(key)
+
+
+def clear_events_file() -> None:
+    _ACTIVE_EVENT_KEYS.clear()
+    try:
+        with _open_db() as conn:
+            conn.execute("DELETE FROM events")
+    except sqlite3.Error:
+        pass
+
+
+def export_events(events: list[dict[str, str]], fmt: str, out_path: Path | None = None) -> Path:
+    """Exportiert Ereignisse als Markdown (.md), JSON (.json) oder CSV (.csv)."""
+    ext = fmt.lower().lstrip(".")
+    if ext not in ("md", "json", "csv"):
+        raise ValueError(f"Unbekanntes Export-Format: {fmt}")
+    if out_path is None:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_path = BASE_DIR / f"watchman_export_{stamp}.{ext}"
+    else:
+        out_path = out_path.expanduser().resolve()
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(f"{out_path.suffix}.tmp")
+    try:
+        if ext == "json":
+            with tmp_path.open("w", encoding="utf-8") as file:
+                json.dump(events, file, indent=2, ensure_ascii=False)
+        elif ext == "csv":
+            with tmp_path.open("w", encoding="utf-8", newline="") as file:
+                writer = csv.writer(file)
+                writer.writerow(["timestamp", "kind", "level", "message"])
+                for item in events:
+                    writer.writerow([
+                        item.get("timestamp", ""),
+                        item.get("kind", ""),
+                        item.get("level", ""),
+                        item.get("message", ""),
+                    ])
+        else:
+            lines = [
+                tr("# Watchman Ereignis-Bericht", "# Watchman Event Report"),
+                "",
+                f"{tr('Erstellt', 'Generated')}: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  ",
+                f"{tr('Einträge', 'Entries')}: {len(events)}",
+                "",
+                tr("| Zeitstempel | Bereich | Stufe | Nachricht |", "| Timestamp | Scope | Level | Message |"),
+                "| --- | --- | --- | --- |",
+            ]
+            for item in events:
+                ts = str(item.get("timestamp", "")).replace("|", "\\|")
+                kind = str(item.get("kind", "")).replace("|", "\\|")
+                level = str(item.get("level", "")).replace("|", "\\|")
+                msg = str(item.get("message", "")).replace("|", "\\|").replace("\n", " ")
+                lines.append(f"| {ts} | {kind} | {level} | {msg} |")
+            with tmp_path.open("w", encoding="utf-8") as file:
+                file.write("\n".join(lines) + "\n")
+        os.replace(tmp_path, out_path)
+    except OSError:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return out_path
+
+
+def format_device_name(info: dict[str, str], known_info: dict[str, str] | None = None) -> str:
+    """Gibt einen lesbaren Namen (Spitzname vor Hostname) zurück."""
+    alias = (info.get("alias") or (known_info or {}).get("alias") or "").strip()
+    hostname = (info.get("hostname") or (known_info or {}).get("hostname") or "").strip()
+    if alias and hostname and alias != hostname:
+        return f" ({alias} · {hostname})"
+    if alias:
+        return f" ({alias})"
+    if hostname:
+        return f" ({hostname})"
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# Modul 1: Heimnetz- / IP-Scanner (ARP-Tabelle + optionaler Ping-Sweep)
+# ---------------------------------------------------------------------------
+
+def detect_local_ip() -> str | None:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("192.0.2.1", 80))
+            return sock.getsockname()[0]
+    except OSError:
+        return None
+
+
+def ping_host(ip: str) -> None:
+    if sys.platform == "darwin":
+        cmd = ["ping", "-c", "1", "-W", "300", ip]
+    elif sys.platform.startswith("win"):
+        cmd = ["ping", "-n", "1", "-w", "300", ip]
+    else:
+        cmd = ["ping", "-c", "1", "-W", "1", ip]
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def ping_local_subnet(local_ip: str) -> None:
+    network = ipaddress.ip_network(f"{local_ip}/24", strict=False)
+    hosts = [str(host) for host in network.hosts() if str(host) != local_ip]
+    print(f"  {style('●', CYAN)} {tr('Aktualisiere Heimnetz-Liste', 'Refreshing local network list')} ({network})...")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=40) as executor:
+        list(executor.map(ping_host, hosts))
+
+
+def parse_arp_output(output: str) -> dict[str, dict[str, str]]:
+    devices: dict[str, dict[str, str]] = {}
+    pattern = re.compile(
+        r"(?P<host>[^\s(]+)?\s*\((?P<ip>\d+\.\d+\.\d+\.\d+)\)\s+at\s+(?P<mac>(?:[0-9a-fA-F]{1,2}:){5}[0-9a-fA-F]{1,2})"
+    )
+    for line in output.splitlines():
+        match = pattern.search(line)
+        if not match:
+            continue
+        ip = match.group("ip")
+        mac = ":".join(part.zfill(2) for part in match.group("mac").lower().split(":"))
+        if mac in ("ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00"):
+            continue
+        if ip.startswith("224.") or ip.startswith("239.") or ip.endswith(".255"):
+            continue
+        raw_host = (match.group("host") or "").strip()
+        hostname = "" if raw_host in ("", "?") else raw_host
+        devices[mac] = {"ip": ip, "hostname": hostname}
+    return devices
+
+
+def read_arp_table() -> dict[str, dict[str, str]]:
+    try:
+        result = subprocess.run(["arp", "-a"], capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(style(tr(f"  Hinweis: `arp -a` konnte nicht ausgeführt werden ({error}).", f"  Note: Could not run `arp -a` ({error})."), GOLD))
+        return {}
+    return parse_arp_output(result.stdout)
+
+
+def run_network_check(ping_subnet: bool, reset: bool = False) -> tuple[int, int]:
+    """Führt den Heimnetz-Check aus. Rückgabe: (aktive Geräte, neue Geräte)."""
+    print(style(tr("╭─ HEIMNETZ-CHECK ─────────────────────────────────────", "╭─ NETWORK CHECK ──────────────────────────────────────"), CYAN))
+    print(f"{style('│', CYAN)} {style(tr('Prüft bekannte & neue Geräte über die ARP-Tabelle.', 'Checks known & new devices via the ARP table.'), DIM)}")
+    print(style("╰──────────────────────────────────────────────────────", CYAN))
+
+    if ping_subnet:
+        local_ip = detect_local_ip()
+        if local_ip:
+            ping_local_subnet(local_ip)
+        else:
+            print(style(tr("  Hinweis: Lokale IP unbekannt (Ping-Sweep übersprungen).", "  Note: Local IP unknown (ping sweep skipped)."), GOLD))
+
+    current = read_arp_table()
+    if not current:
+        print(f"  {style('•', GOLD)} {tr('Keine Geräte in der ARP-Tabelle gefunden.', 'No devices found in the ARP table.')}\n")
+        return (0, 0)
+
+    known: dict[str, dict[str, str]] = {} if reset else load_devices()
+    first_run = not known
+    new_macs = sorted(mac for mac in current if mac not in known)
+    seen_macs = sorted(mac for mac in current if mac in known)
+
+    if first_run:
+        clear_event_keys("net:")
+        print(f"  {style('✓', GREEN)} {tr(f'Erster Lauf: {len(current)} Gerät(e) als Vergleichsstand gespeichert.', f'First run: saved {len(current)} device(s) as baseline.')}")
+        record_event("network", "info", tr(f"Geräte-Basis gespeichert ({len(current)} Geräte)", f"Device baseline saved ({len(current)} devices)"))
+    elif new_macs:
+        print(f"  {style('!', RED)} {style(tr(f'{len(new_macs)} NEUE(S) Gerät(e) entdeckt!', f'{len(new_macs)} NEW device(s) detected!'), RED)}")
+    else:
+        print(f"  {style('✓', GREEN)} {tr(f'Alles ruhig – keine unbekannten neuen Geräte ({len(current)} aktiv).', f'All clear – no unknown new devices ({len(current)} active).')}")
+
+    # Nicht mehr sichtbare Alarme wieder scharfstellen
+    current_new_keys = {f"net:new:{mac}" for mac in new_macs}
+    for key in list(_ACTIVE_EVENT_KEYS):
+        if key.startswith("net:new:") and key not in current_new_keys:
+            _ACTIVE_EVENT_KEYS.discard(key)
+
+    for mac in new_macs:
+        info = current[mac]
+        name = format_device_name(info)
+        badge = style(tr(" [NEU!]", " [NEW!]"), RED) if not first_run else style(tr(" [Basis]", " [Base]"), DIM)
+        print(f"  {style('┃', RED if not first_run else GREEN)} {info['ip']:<15} MAC {mac}{name}{badge}")
+        if not first_run:
+            record_event("network", "alert", tr(f"Neues Gerät: {info['ip']} · {mac}{name}", f"New device: {info['ip']} · {mac}{name}"), event_key=f"net:new:{mac}")
+
+    for mac in seen_macs:
+        info = current[mac]
+        known_info = known.get(mac, {})
+        name = format_device_name(info, known_info)
+        ip_changed = ""
+        old_ip = known_info.get("ip")
+        if old_ip and old_ip != info["ip"]:
+            ip_changed = style(tr(f"  (vorher {old_ip})", f"  (was {old_ip})"), GOLD)
+            record_event(
+                "network",
+                "warn",
+                tr(f"IP gewechselt: {mac}{name} {old_ip} → {info['ip']}", f"IP changed: {mac}{name} {old_ip} → {info['ip']}"),
+                event_key=f"net:ip:{mac}:{info['ip']}",
+            )
+        print(f"  {style('┃', DIM)} {info['ip']:<15} MAC {mac}{name}{ip_changed}")
+
+    if first_run:
+        # Vorhandene Spitznamen beim Reset beibehalten
+        existing = load_devices() if reset else {}
+        merged: dict[str, dict[str, str]] = {}
+        for mac, info in current.items():
+            entry = dict(info)
+            if isinstance(existing.get(mac), dict):
+                alias = (existing[mac].get("alias") or "").strip()
+                if alias:
+                    entry["alias"] = alias
+            merged[mac] = entry
+        save_devices(merged)
+        print(style(f"  {tr('Gespeichert in', 'Saved to')}: {DB_FILE.name}\n", DIM))
+        return (len(current), 0)
+
+    if new_macs:
+        print(style(tr(f"  Hinweis: Neue Geräte bleiben markiert bis [X] Basis neu setzen ({DB_FILE.name}).", f"  Note: New devices stay flagged until [X] Reset baseline ({DB_FILE.name}).") + "\n", DIM))
+    else:
+        print(style(f"  {tr('Vergleichsstand', 'Baseline')}: {DB_FILE.name}\n", DIM))
+    return (len(current), len(new_macs))
+
+
+# ---------------------------------------------------------------------------
+# Modul 2: Dateiänderungs-Tracker (Schneller Metadaten-Cache + SHA-256)
+# ---------------------------------------------------------------------------
+
+def _normalize_baseline_entry(value) -> dict[str, int | str] | None:
+    """Liest sowohl neue Metadaten-Einträge als auch ältere reine SHA-256-Strings."""
+    if isinstance(value, str):
+        return {"sha256": value, "size": -1, "mtime_ns": -1}
+    if isinstance(value, dict) and isinstance(value.get("sha256"), str):
+        return {
+            "sha256": value["sha256"],
+            "size": int(value.get("size", -1)),
+            "mtime_ns": int(value.get("mtime_ns", -1)),
+        }
+    return None
+
+
+def _matches_ignore_pattern(name: str, rel: str, patterns: tuple[str, ...] | list[str]) -> bool:
+    for pattern in patterns:
+        if fnmatch.fnmatch(name, pattern) or fnmatch.fnmatch(rel, pattern):
+            return True
+    return False
+
+
+def sha256_file(path: Path) -> str | None:
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as file:
+            for chunk in iter(lambda: file.read(65536), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def scan_folder(
+    folder: Path,
+    previous: dict[str, dict[str, int | str]] | None = None,
+    max_files: int = MAX_FILES,
+    ignore_patterns: tuple[str, ...] | list[str] = (),
+) -> tuple[dict[str, dict[str, int | str]], bool, dict[str, float | int]]:
+    """Scannt einen Ordner; überspringt SHA-256, wenn Größe & mtime_ns unverändert sind."""
+    started = time.perf_counter()
+    entries: dict[str, dict[str, int | str]] = {}
+    truncated = False
+    hashed = 0
+    cached = 0
+    ignored = 0
+
+    for root, dirs, files in os.walk(folder):
+        dirs[:] = sorted(d for d in dirs if d not in IGNORE_DIRS)
+        root_path = Path(root)
+        for name in sorted(files):
+            if name in IGNORE_FILES or name.startswith("watchman_export_"):
+                continue
+            full_path = root_path / name
+            rel = str(full_path.relative_to(folder))
+            if ignore_patterns and _matches_ignore_pattern(name, rel, ignore_patterns):
+                ignored += 1
+                continue
+            try:
+                stat = full_path.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if not full_path.is_file() or full_path.is_symlink():
+                continue
+
+            prev_entry = previous.get(rel) if previous else None
+            if (
+                prev_entry is not None
+                and prev_entry["size"] == stat.st_size
+                and prev_entry["mtime_ns"] == stat.st_mtime_ns
+            ):
+                entries[rel] = {
+                    "sha256": prev_entry["sha256"],
+                    "size": stat.st_size,
+                    "mtime_ns": stat.st_mtime_ns,
+                }
+                cached += 1
+            else:
+                digest = sha256_file(full_path)
+                if digest is None:
+                    continue
+                entries[rel] = {
+                    "sha256": digest,
+                    "size": stat.st_size,
+                    "mtime_ns": stat.st_mtime_ns,
+                }
+                hashed += 1
+
+            if len(entries) >= max_files:
+                truncated = True
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                return entries, truncated, {"hashed": hashed, "cached": cached, "ignored": ignored, "elapsed_ms": elapsed_ms}
+
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    return entries, truncated, {"hashed": hashed, "cached": cached, "ignored": ignored, "elapsed_ms": elapsed_ms}
+
+
+def run_file_check(
+    folder: Path,
+    reset: bool = False,
+    max_files: int = MAX_FILES,
+    ignore_patterns: tuple[str, ...] | list[str] = (),
+) -> tuple[int, int]:
+    """Führt den Datei-Check aus. Rückgabe: (geprüfte Dateien, Änderungen gesamt)."""
+    print(style(tr("╭─ DATEIÄNDERUNGS-TRACKER ─────────────────────────────", "╭─ FILE INTEGRITY TRACKER ─────────────────────────────"), CYAN))
+    print(f"{style('│', CYAN)} {tr('Ordner', 'Folder')}: {style(str(folder), BOLD)}")
+    if ignore_patterns:
+        print(f"{style('│', CYAN)} {style(tr('Ignoriert', 'Ignored') + ': ' + ', '.join(ignore_patterns), DIM)}")
+    print(style("╰──────────────────────────────────────────────────────", CYAN))
+
+    if not folder.exists() or not folder.is_dir():
+        print(style(tr(f"  Fehler: Ordner '{folder}' existiert nicht.", f"  Error: Folder '{folder}' does not exist.") + "\n", RED))
+        return (0, 0)
+
+    folder_key = str(folder.resolve())
+    previous = None if reset else load_folder_baseline(folder_key)
+
+    current, truncated, stats = scan_folder(
+        folder,
+        previous=previous,
+        max_files=max_files,
+        ignore_patterns=ignore_patterns,
+    )
+    if truncated:
+        print(style(tr(f"  Hinweis: Begrenzt auf die ersten {max_files} Dateien.", f"  Note: Limited to the first {max_files} files."), GOLD))
+
+    ignored_note = (
+        f" · {stats['ignored']} {tr('ignoriert', 'ignored')}" if stats["ignored"] else ""
+    )
+    print(
+        style(
+            tr(
+                f"  Tempo: {stats['cached']} per Cache, {stats['hashed']} neu gehasht{ignored_note} ({stats['elapsed_ms']:.1f} ms)",
+                f"  Speed: {stats['cached']} cached, {stats['hashed']} hashed{ignored_note} ({stats['elapsed_ms']:.1f} ms)",
+            ),
+            DIM,
+        )
+    )
+
+    if previous is None:
+        clear_event_keys(f"file:{folder_key}:")
+        save_folder_baseline(folder_key, current)
+        print(f"  {style('✓', GREEN)} {tr(f'Vergleichsstand erstellt: {len(current)} Datei(en) erfasst.', f'Baseline created: {len(current)} file(s) tracked.')}")
+        record_event("files", "info", tr(f"Datei-Basis erstellt ({folder.name}: {len(current)} Dateien)", f"File baseline created ({folder.name}: {len(current)} files)"))
+        print(style(f"  {tr('Gespeichert in', 'Saved to')}: {DB_FILE.name}\n", DIM))
+        return (len(current), 0)
+
+    modified = sorted(
+        path for path in current if path in previous and current[path]["sha256"] != previous[path]["sha256"]
+    )
+    added = sorted(path for path in current if path not in previous)
+    deleted = sorted(path for path in previous if path not in current)
+    changes = len(modified) + len(added) + len(deleted)
+
+    active_file_keys = (
+        {f"file:{folder_key}:mod:{p}:{str(current[p]['sha256'])[:8]}" for p in modified}
+        | {f"file:{folder_key}:add:{p}" for p in added}
+        | {f"file:{folder_key}:del:{p}" for p in deleted}
+    )
+    for key in list(_ACTIVE_EVENT_KEYS):
+        if key.startswith(f"file:{folder_key}:") and key not in active_file_keys:
+            _ACTIVE_EVENT_KEYS.discard(key)
+
+    if changes == 0:
+        print(f"  {style('✓', GREEN)} {tr(f'Keine Änderungen – alle {len(current)} Datei(en) sind unverändert.', f'No changes – all {len(current)} file(s) are unchanged.')}")
+        print(style(f"  {tr('Vergleichsstand', 'Baseline')}: {DB_FILE.name}\n", DIM))
+    else:
+        for path in modified:
+            print(f"  {style('┃', RED)} {style(tr('[GEÄNDERT!]', '[MODIFIED!]'), RED)} {path}")
+            record_event(
+                "files",
+                "alert",
+                tr(f"Datei geändert ({folder.name}): {path}", f"File modified ({folder.name}): {path}"),
+                event_key=f"file:{folder_key}:mod:{path}:{str(current[path]['sha256'])[:8]}",
+            )
+        for path in added:
+            print(f"  {style('┃', GOLD)} {style(tr('[NEU]      ', '[NEW]      '), GOLD)} {path}")
+            record_event(
+                "files",
+                "warn",
+                tr(f"Neue Datei ({folder.name}): {path}", f"New file ({folder.name}): {path}"),
+                event_key=f"file:{folder_key}:add:{path}",
+            )
+        for path in deleted:
+            print(f"  {style('┃', GOLD)} {style(tr('[GELÖSCHT] ', '[DELETED]  '), GOLD)} {path}")
+            record_event(
+                "files",
+                "warn",
+                tr(f"Datei gelöscht ({folder.name}): {path}", f"File deleted ({folder.name}): {path}"),
+                event_key=f"file:{folder_key}:del:{path}",
+            )
+        print(style(tr(f"  Hinweis: Änderungen bleiben markiert bis [X] Basis neu setzen ({DB_FILE.name}).", f"  Note: Changes stay flagged until [X] Reset baseline ({DB_FILE.name}).") + "\n", DIM))
+
+    return (len(current), changes)
+
+
+def run_file_checks(
+    folders: list[Path],
+    reset: bool = False,
+    max_files: int = MAX_FILES,
+    ignore_patterns: tuple[str, ...] | list[str] = (),
+) -> tuple[int, int]:
+    """Prüft alle überwachten Ordner nacheinander."""
+    total_files = 0
+    total_changes = 0
+    for folder in folders:
+        files_count, changes_count = run_file_check(
+            folder,
+            reset=reset,
+            max_files=max_files,
+            ignore_patterns=ignore_patterns,
+        )
+        total_files += files_count
+        total_changes += changes_count
+    return (total_files, total_changes)
+
+
+def format_watch_dirs_summary(folders: list[Path]) -> str:
+    if not folders:
+        return tr("keiner", "none")
+    if len(folders) == 1:
+        return folders[0].name or str(folders[0])
+    names = ", ".join(p.name or str(p) for p in folders[:3])
+    suffix = f", +{len(folders) - 3}" if len(folders) > 3 else ""
+    return f"{len(folders)} {tr('Ordner', 'folders')} ({names}{suffix})"
+
+
+# ---------------------------------------------------------------------------
+# Interaktive Bildschirme (Multi-Page TUI mit Tab-Navigation & DE/EN)
+# ---------------------------------------------------------------------------
+
+NAV_PAGES: tuple[tuple[str, str, str, str], ...] = (
+    ("1", "network", "Netz", "Net"),
+    ("2", "files", "Dateien", "Files"),
+    ("3", "full", "Komplett", "Full"),
+    ("4", "live", "Live", "Live"),
+    ("5", "settings", "Setup", "Setup"),
+    ("6", "history", "Verlauf", "History"),
+)
+PAGE_ORDER: tuple[str, ...] = tuple(page_id for _, page_id, _, _ in NAV_PAGES)
+KEY_TO_PAGE: dict[str, str] = {key: page_id for key, page_id, _, _ in NAV_PAGES}
+KEY_TO_PAGE.update({"0": "quit", "q": "quit", "m": "menu"})
+
+
+def cycle_page(current: str, step: int) -> str:
+    if current not in PAGE_ORDER:
+        return PAGE_ORDER[0]
+    idx = (PAGE_ORDER.index(current) + step) % len(PAGE_ORDER)
+    return PAGE_ORDER[idx]
+
+
+def read_key(timeout: float | None = None) -> str | None:
+    """Liest eine einzelne Taste (inkl. Pfeiltasten ←/→/↑/↓), optional mit Timeout."""
+    if not sys.stdin.isatty() or termios is None or tty is None:
+        if timeout is not None:
+            time.sleep(timeout)
+            return None
+        try:
+            return input().strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return "quit"
+
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        ready, _, _ = select.select([sys.stdin], [], [], timeout)
+        if not ready:
+            return None
+        ch = sys.stdin.read(1)
+        if ch in ("\x03", "\x04"):  # Strg+C / Strg+D
+            return "ctrl_c"
+        if ch in ("\r", "\n"):
+            return "enter"
+        if ch == "\x1b":
+            # Pfeiltasten & andere Escape-Sequenzen sauber lesen, ohne versehentlich ins Menü zu springen
+            if select.select([sys.stdin], [], [], 0.05)[0]:
+                seq = sys.stdin.read(1)
+                if seq in ("[", "O"):
+                    rest = ""
+                    while select.select([sys.stdin], [], [], 0.05)[0]:
+                        nxt = sys.stdin.read(1)
+                        rest += nxt
+                        if nxt.isalpha() or nxt == "~":
+                            break
+                    if seq == "[":
+                        if rest == "A":
+                            return "up"
+                        if rest == "B":
+                            return "down"
+                        if rest == "C":
+                            return "right"
+                        if rest == "D":
+                            return "left"
+                return None
+            return "esc"
+        return ch.lower()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+
+
+def language_select_screen() -> str | None:
+    """Schön formatiertes Start-Menü zur Sprachauswahl (DE / EN)."""
+    options = (
+        ("de", "Deutsch", "Heimnetz- & Dateiänderungs-Wächter"),
+        ("en", "English", "Home Network & File Integrity Watcher"),
+    )
+    selected = 0 if _LANG == "de" else 1
+    amber = "\033[1;38;5;208m"
+    flame = "\033[1;38;5;214m"
+    gold = "\033[1;38;5;226m"
+
+    while True:
+        clear_screen()
+        print()
+        print(f"  {style('╔══════════════════════════════════════════════════════════════╗', amber)}")
+        print(f"  {style('║', amber)}  {style('✦', gold)}  {style('W A T C H M A N', flame)}  {style('·', DIM)}  {style('SPRACHE  /  LANGUAGE', BOLD + CYAN)}                 {style('║', amber)}")
+        print(f"  {style('║', amber)}     {style('Choose your interface language · Wähle deine Sprache', DIM)}     {style('║', amber)}")
+        print(f"  {style('╚══════════════════════════════════════════════════════════════╝', amber)}")
+        print()
+        print(f"  {style('╭──────────────────────────────────────────────────────────────╮', CYAN)}")
+        print(f"  {style('│', CYAN)}                                                              {style('│', CYAN)}")
+        for idx, (code, label, desc) in enumerate(options):
+            active = idx == selected
+            if active:
+                pointer = style("▸", gold)
+                badge = style(f"[{idx + 1}]", flame)
+                title = style(f"{label:<9}", BOLD + gold)
+                sub = style(desc, CYAN)
+                line_text = f"   {pointer} {badge} {title} ·  {sub}"
+                pad_len = max(0, 62 - len(f"   ▸ [{idx + 1}] {label:<9} ·  {desc}"))
+            else:
+                badge = style(f"[{idx + 1}]", DIM)
+                title = style(f"{label:<9}", DIM)
+                sub = style(desc, DIM)
+                line_text = f"     {badge} {title} ·  {sub}"
+                pad_len = max(0, 62 - len(f"     [{idx + 1}] {label:<9} ·  {desc}"))
+            print(f"  {style('│', CYAN)}{line_text}{' ' * pad_len}{style('│', CYAN)}")
+        print(f"  {style('│', CYAN)}                                                              {style('│', CYAN)}")
+        print(f"  {style('╰──────────────────────────────────────────────────────────────╯', CYAN)}")
+        print()
+        print(f"  {style('↑/↓', amber)} {style('Auswählen / Select', DIM)}   {style('[1/2]', amber)} {style('Direkt / Direct', DIM)}   {style('[Enter]', GREEN)} {style('Start', DIM)}   {style('[0/Q]', DIM)} {style('Exit', DIM)}")
+
+        key = read_key()
+        if key in ("ctrl_c", "0", "q"):
+            return None
+        if key == "1":
+            return "de"
+        if key == "2":
+            return "en"
+        if key in ("up", "left"):
+            selected = (selected - 1) % len(options)
+        elif key in ("down", "right"):
+            selected = (selected + 1) % len(options)
+        elif key == "enter":
+            return options[selected][0]
+
+
+def draw_nav_bar(active_page: str) -> None:
+    """Zeigt oben auf jeder Seite eine kompakte, 80-Spalten-taugliche Navigationsleiste."""
+    tabs: list[str] = []
+    for key, page_id, label_de, label_en in NAV_PAGES:
+        text = f"[{key}]{tr(label_de, label_en)}"
+        if page_id == active_page:
+            tabs.append(style(f"▸{text}", "\033[1;38;5;208m"))
+        else:
+            tabs.append(style(text, DIM))
+    menu_label = tr("[M]Menü", "[M]Menu")
+    exit_label = tr("[0]Ende", "[0]Exit")
+    tabs.append(style(menu_label, "\033[1;38;5;208m") if active_page == "menu" else style(menu_label, DIM))
+    tabs.append(style(exit_label, DIM))
+    bar = style("│", DIM).join(tabs)
+    print(f"  {bar}")
+    print(style("  " + "─" * 76, DIM))
+    print()
+
+
+def resolve_nav_key(key: str | None, current_page: str) -> str | None:
+    if key is None:
+        return None
+    if key in ("right",):
+        return cycle_page(current_page, 1)
+    if key in ("left",):
+        return cycle_page(current_page, -1)
+    if key == "esc":
+        return "menu"
+    return KEY_TO_PAGE.get(key)
+
+
+def prompt_watch_dirs(state: dict) -> None:
+    """Verwaltet die Liste mehrerer überwachter Ordner."""
+    while True:
+        folders: list[Path] = state["watch_dirs"]
+        clear_screen()
+        draw_nav_bar("files")
+        draw_header(tr("ÜBERWACHTE ORDNER", "WATCHED FOLDERS"), tr(f"{len(folders)} Ordner aktiv", f"{len(folders)} folder(s) active"))
+        for idx, folder in enumerate(folders, start=1):
+            exists = style("OK", GREEN) if folder.is_dir() else style(tr("FEHLT", "MISSING"), RED)
+            print(f"  {style(f'[{idx}]', CYAN)} {folder}  {style(f'({exists})', DIM)}")
+        print()
+        print(
+            f"  {style('[+]', GREEN)} {tr('Ordner hinzufügen', 'Add folder')}   "
+            f"{style('[-]', GOLD)} {tr('Ordner entfernen', 'Remove folder')}   "
+            f"{style('[E]', CYAN)} {tr('Liste ersetzen', 'Replace list')}   "
+            f"{style('[Enter]', DIM)} {tr('Zurück', 'Back')}"
+        )
+        key = read_key()
+        if key in ("ctrl_c", "enter", "esc", "0", "q"):
+            return
+        if key == "+":
+            try:
+                raw = input(style(tr("\n  ╰─▸ Ordnerpfad hinzufügen (leer = abbrechen): ", "\n  ╰─▸ Folder path to add (blank = cancel): "), CYAN)).strip()
+            except (EOFError, KeyboardInterrupt):
+                return
+            if raw:
+                candidate = Path(raw).expanduser().resolve()
+                if candidate.is_dir():
+                    if candidate not in folders:
+                        folders.append(candidate)
+                        record_event("files", "info", tr(f"Ordner hinzugefügt: {candidate}", f"Folder added: {candidate}"))
+                else:
+                    print(style(tr(f"  Ordner nicht gefunden: {candidate}", f"  Folder not found: {candidate}"), RED))
+                    wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
+        elif key == "-":
+            if len(folders) <= 1:
+                print(style(tr("\n  Mindestens ein überwachter Ordner muss bleiben.", "\n  At least one watched folder must remain."), GOLD))
+                wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
+                continue
+            try:
+                raw = input(style(tr("\n  ╰─▸ Nummer zum Entfernen (leer = abbrechen): ", "\n  ╰─▸ Number to remove (blank = cancel): "), CYAN)).strip()
+            except (EOFError, KeyboardInterrupt):
+                return
+            if raw:
+                try:
+                    idx = int(raw) - 1
+                    if 0 <= idx < len(folders):
+                        removed = folders.pop(idx)
+                        record_event("files", "info", tr(f"Ordner entfernt: {removed}", f"Folder removed: {removed}"))
+                    else:
+                        print(style(tr("  Nummer außerhalb der Liste.", "  Number out of range."), GOLD))
+                        wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
+                except ValueError:
+                    print(style(tr("  Bitte eine gültige Nummer eingeben.", "  Please enter a valid number."), GOLD))
+                    wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
+        elif key == "e":
+            try:
+                raw = input(style(tr("\n  ╰─▸ Neuer einzelner Ordnerpfad (leer = abbrechen): ", "\n  ╰─▸ New single folder path (blank = cancel): "), CYAN)).strip()
+            except (EOFError, KeyboardInterrupt):
+                return
+            if raw:
+                candidate = Path(raw).expanduser().resolve()
+                if candidate.is_dir():
+                    state["watch_dirs"] = [candidate]
+                else:
+                    print(style(tr(f"  Ordner nicht gefunden: {candidate}", f"  Folder not found: {candidate}"), RED))
+                    wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
+
+
+def prompt_interval(state: dict) -> None:
+    try:
+        raw = input(style(tr("\n  ╰─▸ Intervall in Sekunden (min. 5): ", "\n  ╰─▸ Interval in seconds (min. 5): "), CYAN)).strip()
+    except (EOFError, KeyboardInterrupt):
+        return
+    if not raw:
+        return
+    try:
+        value = int(raw)
+    except ValueError:
+        print(style(tr("  Bitte eine gültige Zahl eingeben.", "  Please enter a valid number."), GOLD))
+        wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
+        return
+    if value >= 5:
+        state["interval"] = value
+    else:
+        print(style(tr("  Bitte mindestens 5 Sekunden eingeben.", "  Please enter at least 5 seconds."), GOLD))
+        wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
+
+
+def parse_ignore_patterns(raw: str) -> list[str]:
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def prompt_ignore_patterns(state: dict) -> None:
+    current = ", ".join(state["ignore_patterns"]) or tr("keine", "none")
+    print(style(tr(f"\n  Aktuelle Ignorier-Muster: {current}", f"\n  Current ignore patterns: {current}"), DIM))
+    try:
+        raw = input(style(tr("  ╰─▸ Muster kommagetrennt (z. B. *.log, *.tmp; 'leer' = löschen): ", "  ╰─▸ Comma-separated patterns (e.g. *.log, *.tmp; 'clear' = remove): "), CYAN)).strip()
+    except (EOFError, KeyboardInterrupt):
+        return
+    if not raw:
+        return
+    if raw.lower() in ("leer", "clear", "none"):
+        state["ignore_patterns"] = []
+    else:
+        state["ignore_patterns"] = parse_ignore_patterns(raw)
+
+
+def prompt_max_files(state: dict) -> None:
+    try:
+        raw = input(style(tr(f"\n  ╰─▸ Datei-Limit (aktuell {state['max_files']}, min. 10): ", f"\n  ╰─▸ File limit (current {state['max_files']}, min. 10): "), CYAN)).strip()
+    except (EOFError, KeyboardInterrupt):
+        return
+    if not raw:
+        return
+    try:
+        value = int(raw)
+    except ValueError:
+        print(style(tr("  Bitte eine gültige Zahl eingeben.", "  Please enter a valid number."), GOLD))
+        wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
+        return
+    if value >= 10:
+        state["max_files"] = value
+    else:
+        print(style(tr("  Bitte mindestens 10 eingeben.", "  Please enter at least 10."), GOLD))
+        wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
+
+
+def print_page_footer(actions: str) -> None:
+    print(style("  " + "─" * 76, DIM))
+    print(f"  {actions}")
+    print(style(tr("  Wechseln: [1-6] · [←/→] vorherige/nächste Seite · [M] Menü · [0] Ende", "  Switch: [1-6] · [←/→] prev/next page · [M] Menu · [0] Exit"), DIM))
+
+
+def prompt_device_alias(current_devices: dict[str, dict[str, str]]) -> None:
+    """Ermöglicht das Vergeben eigener Spitznamen für bekannte/aktive Geräte."""
+    known = load_devices()
+    all_macs = sorted(set(known.keys()) | set(current_devices.keys()))
+    if not all_macs:
+        print(style(tr("\n  Keine Geräte zum Benennen vorhanden.", "\n  No devices available to name."), GOLD))
+        wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
+        return
+
+    clear_screen()
+    draw_nav_bar("network")
+    draw_header(tr("GERÄTENAMEN VERGEBEN", "ASSIGN DEVICE ALIAS"), tr("Eigener Spitzname für MAC-Adressen", "Custom nickname for MAC addresses"))
+    for idx, mac in enumerate(all_macs, start=1):
+        known_info = known.get(mac, {}) if isinstance(known.get(mac), dict) else {}
+        cur_info = current_devices.get(mac, {})
+        ip = cur_info.get("ip") or known_info.get("ip") or "?"
+        name = format_device_name(cur_info, known_info)
+        tag = "" if mac in known else style(tr(" [NEU!]", " [NEW!]"), RED)
+        print(f"  {style(f'[{idx}]', CYAN)} {ip:<15} MAC {mac}{name}{tag}")
+    print()
+    try:
+        raw_idx = input(style(tr("  ╰─▸ Nummer wählen (leer = abbrechen): ", "  ╰─▸ Choose number (blank = cancel): "), CYAN)).strip()
+    except (EOFError, KeyboardInterrupt):
+        return
+    if not raw_idx:
+        return
+    try:
+        selected_idx = int(raw_idx) - 1
+    except ValueError:
+        print(style(tr("  Bitte eine gültige Nummer eingeben.", "  Please enter a valid number."), GOLD))
+        wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
+        return
+    if not (0 <= selected_idx < len(all_macs)):
+        print(style(tr("  Nummer außerhalb der Liste.", "  Number out of range."), GOLD))
+        wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
+        return
+
+    mac = all_macs[selected_idx]
+    existing = known.get(mac, {}) if isinstance(known.get(mac), dict) else {}
+    cur_info = current_devices.get(mac, {})
+    old_alias = (existing.get("alias") or "").strip()
+    hint = tr(f" (aktuell: {old_alias})", f" (current: {old_alias})") if old_alias else ""
+    try:
+        new_alias = input(style(tr(f"  ╰─▸ Spitzname für {mac}{hint} (leer = entfernen): ", f"  ╰─▸ Alias for {mac}{hint} (blank = remove): "), CYAN)).strip()
+    except (EOFError, KeyboardInterrupt):
+        return
+
+    upsert_device(
+        mac,
+        cur_info.get("ip") or existing.get("ip") or "",
+        cur_info.get("hostname") or existing.get("hostname") or "",
+        new_alias,
+    )
+    if new_alias:
+        record_event("network", "info", tr(f"Gerät benannt: {mac} → {new_alias}", f"Device named: {mac} → {new_alias}"))
+    else:
+        record_event("network", "info", tr(f"Gerätename entfernt: {mac}", f"Device alias removed: {mac}"))
+    clear_event_keys(f"net:new:{mac}")
+
+
+def main_menu_screen(state: dict) -> str:
+    """Interaktives Hauptmenü mit direktem Einstieg in jede Seite."""
+    while True:
+        clear_screen()
+        draw_nav_bar("menu")
+        ping_status = tr("Ping EIN", "Ping ON") if state["ping_subnet"] else tr("nur ARP", "ARP only")
+        draw_header(tr("HAUPTMENÜ", "MAIN MENU"), f"{format_watch_dirs_summary(state['watch_dirs'])} · {ping_status} · Live: {state['interval']}s")
+        print(f"  {style('[1]', CYAN)} {tr('Heimnetz-Check         ', 'Network Check          ')}{style(tr('→ Geräte, Spitznamen & neue IPs', '→ Devices, aliases & new IPs'), DIM)}")
+        print(f"  {style('[2]', CYAN)} {tr('Datei-Tracker          ', 'File Tracker           ')}{style(tr('→ Geänderte/neue/gelöschte Dateien', '→ Modified/new/deleted files'), DIM)}")
+        print(f"  {style('[3]', CYAN)} {tr('Komplett-Check         ', 'Full Check             ')}{style(tr('→ Beide Checks zusammen', '→ Both checks together'), DIM)}")
+        print(f"  {style('[4]', GREEN)} {tr('Live-Überwachung       ', 'Live Watch             ')}{style(tr('→ Dauerüberwachung mit direktem Tab-Wechsel', '→ Continuous monitoring with tab switching'), DIM)}")
+        print(f"  {style('[5]', GOLD)} {tr('Einstellungen          ', 'Settings               ')}{style(tr('→ Ordner, Ping, Muster, Sprache, Reset', '→ Folders, ping, patterns, language, reset'), DIM)}")
+        print(f"  {style('[6]', CYAN)} {tr('Verlauf                ', 'History                ')}{style(tr('→ Ereignis-Protokoll, Filter & Export', '→ Event log, filters & export'), DIM)}")
+        print(f"  {style('[B]', '\033[1;38;5;208m')} {tr('Feuer-Banner           ', 'Fire Banner            ')}{style(tr('→ Start-Animation erneut abspielen', '→ Replay startup animation'), DIM)}")
+        print(f"  {style('[0]', DIM)} {tr('Beenden', 'Exit')}")
+        print()
+        print(style(tr("  Tipp: Tasten 1–6 oder ←/→ wechseln direkt ohne Enter.", "  Tip: Keys 1–6 or ←/→ switch directly without Enter."), DIM))
+
+        key = read_key()
+        if key == "ctrl_c":
+            return "quit"
+        if key == "b":
+            play_animated_banner()
+            continue
+        target = resolve_nav_key(key, "menu")
+        if target and target != "menu":
+            return target
+
+
+def network_screen(state: dict) -> str:
+    """Eigene interaktive Seite für den Heimnetz-Check."""
+    reset_next = False
+    while True:
+        clear_screen()
+        draw_nav_bar("network")
+        ping_status = tr("Ping EIN", "Ping ON") if state["ping_subnet"] else tr("nur ARP", "ARP only")
+        draw_header(tr("HEIMNETZ-CHECK", "NETWORK CHECK"), f"{tr('Modus', 'Mode')}: {ping_status}")
+        run_network_check(ping_subnet=state["ping_subnet"], reset=reset_next)
+        reset_next = False
+
+        ping_val = tr("EIN", "ON") if state["ping_subnet"] else tr("AUS", "OFF")
+        ping_btn = style("[P]", CYAN) + f" Ping: {ping_val}"
+        print_page_footer(
+            f"{style('[R]', GREEN)} {tr('Neu', 'Scan')}   {ping_btn}   {style('[N]', CYAN)} {tr('Gerät benennen', 'Name device')}   {style('[X]', GOLD)} {tr('Basis neu', 'Reset base')}"
+        )
+        while True:
+            key = read_key()
+            if key == "ctrl_c":
+                return "menu"
+            if key == "r" or key == "enter":
+                break
+            if key == "p":
+                state["ping_subnet"] = not state["ping_subnet"]
+                break
+            if key == "n":
+                prompt_device_alias(read_arp_table())
+                break
+            if key == "x":
+                reset_next = True
+                break
+            target = resolve_nav_key(key, "network")
+            if target and target != "network":
+                return target
+
+
+def files_screen(state: dict) -> str:
+    """Eigene interaktive Seite für den Datei-Tracker."""
+    reset_next = False
+    while True:
+        clear_screen()
+        draw_nav_bar("files")
+        draw_header(tr("DATEI-TRACKER", "FILE TRACKER"), f"{tr('Überwacht', 'Watching')}: {format_watch_dirs_summary(state['watch_dirs'])}")
+        run_file_checks(
+            state["watch_dirs"],
+            reset=reset_next,
+            max_files=state["max_files"],
+            ignore_patterns=state["ignore_patterns"],
+        )
+        reset_next = False
+
+        print_page_footer(
+            f"{style('[R]', GREEN)} {tr('Neu', 'Scan')}   {style('[O]', CYAN)} {tr('Ordner', 'Folders')} ({len(state['watch_dirs'])})   {style('[G]', CYAN)} {tr('Ignorier-Muster', 'Ignore')}   {style('[X]', GOLD)} {tr('Basis neu', 'Reset base')}"
+        )
+        while True:
+            key = read_key()
+            if key == "ctrl_c":
+                return "menu"
+            if key == "r" or key == "enter":
+                break
+            if key == "o":
+                prompt_watch_dirs(state)
+                save_settings(state)
+                break
+            if key == "g":
+                prompt_ignore_patterns(state)
+                save_settings(state)
+                break
+            if key == "x":
+                reset_next = True
+                break
+            target = resolve_nav_key(key, "files")
+            if target and target != "files":
+                return target
+
+
+def full_check_screen(state: dict) -> str:
+    """Eigene interaktive Seite für den Komplett-Check."""
+    while True:
+        clear_screen()
+        draw_nav_bar("full")
+        ping_status = tr("Ping EIN", "Ping ON") if state["ping_subnet"] else tr("nur ARP", "ARP only")
+        date_fmt = "%d.%m.%Y %H:%M:%S" if _LANG == "de" else "%Y-%m-%d %H:%M:%S"
+        draw_header(tr("KOMPLETT-CHECK", "FULL CHECK"), f"{datetime.now().strftime(date_fmt)} · {ping_status}")
+        run_network_check(ping_subnet=state["ping_subnet"])
+        run_file_checks(
+            state["watch_dirs"],
+            max_files=state["max_files"],
+            ignore_patterns=state["ignore_patterns"],
+        )
+
+        ping_val = tr("EIN", "ON") if state["ping_subnet"] else tr("AUS", "OFF")
+        ping_btn = style("[P]", CYAN) + f" Ping: {ping_val}"
+        print_page_footer(
+            f"{style('[R]', GREEN)} {tr('Neu scannen', 'Scan again')}   {ping_btn}   {style('[O]', CYAN)} {tr('Ordner', 'Folders')} ({len(state['watch_dirs'])})"
+        )
+        while True:
+            key = read_key()
+            if key == "ctrl_c":
+                return "menu"
+            if key == "r" or key == "enter":
+                break
+            if key == "p":
+                state["ping_subnet"] = not state["ping_subnet"]
+                save_settings(state)
+                break
+            if key == "o":
+                prompt_watch_dirs(state)
+                save_settings(state)
+                break
+            target = resolve_nav_key(key, "full")
+            if target and target != "full":
+                return target
+
+
+def run_live_watch(state: dict, interactive: bool = False) -> str:
+    """Dauerüberwachung auf eigenem Bildschirm – mit direktem Seitenwechsel."""
+    round_num = 0
+    try:
+        while True:
+            round_num += 1
+            interval = state["interval"]
+            clear_screen()
+            if interactive:
+                draw_nav_bar("live")
+            now = datetime.now().strftime("%H:%M:%S")
+            draw_header(tr("LIVE-ÜBERWACHUNG", "LIVE WATCH"), f"{tr('Runde', 'Round')} {round_num} · {now} · {tr('alle', 'every')} {interval}s")
+            run_network_check(ping_subnet=state["ping_subnet"])
+            run_file_checks(
+                state["watch_dirs"],
+                max_files=state["max_files"],
+                ignore_patterns=state["ignore_patterns"],
+            )
+
+            if not interactive:
+                print(style(tr(f"  Nächster Check in {interval} Sekunden... (Strg+C zum Beenden)", f"  Next check in {interval} seconds... (Ctrl+C to stop)"), DIM))
+                time.sleep(interval)
+                continue
+
+            ping_val = tr("EIN", "ON") if state["ping_subnet"] else tr("AUS", "OFF")
+            ping_btn = style("[P]", CYAN) + f" Ping: {ping_val}"
+            print_page_footer(
+                f"{style('[R]', GREEN)} {tr('Sofort scannen', 'Scan now')}   {ping_btn}   {style('[I]', CYAN)} {tr('Intervall', 'Interval')} ({interval}s)"
+            )
+            deadline = time.monotonic() + interval
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                key = read_key(timeout=min(0.25, remaining))
+                if key is None:
+                    continue
+                if key == "ctrl_c":
+                    return "menu"
+                if key == "r":
+                    break
+                if key == "p":
+                    state["ping_subnet"] = not state["ping_subnet"]
+                    break
+                if key == "i":
+                    prompt_interval(state)
+                    break
+                target = resolve_nav_key(key, "live")
+                if target and target != "live":
+                    return target
+    except KeyboardInterrupt:
+        print()
+        return "menu"
+
+
+def settings_screen(state: dict) -> str:
+    """Eigene interaktive Seite für Einstellungen (dauerhaft in SQLite gespeichert)."""
+    while True:
+        clear_screen()
+        draw_nav_bar("settings")
+        draw_header(tr("EINSTELLUNGEN", "SETTINGS"), tr("Werden dauerhaft in watchman.db gespeichert", "Saved persistently in watchman.db"))
+        ping_label = style(tr("EIN", "ON"), GREEN) if state["ping_subnet"] else style(tr("AUS", "OFF"), DIM)
+        notify_label = style(tr("EIN", "ON"), GREEN) if state["notifications"] else style(tr("AUS", "OFF"), DIM)
+        ignore_label = ", ".join(state["ignore_patterns"]) if state["ignore_patterns"] else tr("keine", "none")
+        lang_label = "Deutsch" if _LANG == "de" else "English"
+        print(f"  {style('[O]', CYAN)} {tr('Überwachte Ordner', 'Watched folders')} ({len(state['watch_dirs'])})      {style(format_watch_dirs_summary(state['watch_dirs']), BOLD)}")
+        print(f"  {style('[P]', CYAN)} {tr('Ping-Sweep umschalten       ', 'Toggle ping sweep           ')}{ping_label}")
+        print(f"  {style('[I]', CYAN)} {tr('Live-Intervall ändern       ', 'Change live interval        ')}{style(str(state['interval']) + tr(' Sek.', ' sec'), BOLD)}")
+        print(f"  {style('[G]', CYAN)} {tr('Ignorier-Muster ändern      ', 'Change ignore patterns      ')}{style(ignore_label, BOLD)}")
+        print(f"  {style('[L]', CYAN)} {tr('Datei-Limit ändern          ', 'Change file limit           ')}{style(str(state['max_files']) + tr(' Dateien', ' files'), BOLD)}")
+        print(f"  {style('[A]', CYAN)} {tr('Live-Benachrichtigungen     ', 'Live notifications          ')}{notify_label}")
+        print(f"  {style('[T]', CYAN)} {tr('Sprache wechseln            ', 'Switch language             ')}{style(lang_label, BOLD)}")
+        print(f"  {style('[X]', GOLD)} {tr('Vergleichsstände neu setzen ', 'Reset baselines             ')}{style(tr('(Geräte & Dateien)', '(Devices & files)'), DIM)}")
+        print(f"  {style('[B]', '\033[1;38;5;208m')} {tr('Feuer-Banner abspielen      ', 'Replay fire banner          ')}{style(tr('(Start-Animation)', '(Startup animation)'), DIM)}")
+        print()
+        print_page_footer(
+            f"{style('[O]', CYAN)} {tr('Ordner', 'Dir')} {style('[P]', CYAN)} Ping {style('[I]', CYAN)} {tr('Int.', 'Int.')} {style('[G]', CYAN)} {tr('Must.', 'Ign.')} {style('[L]', CYAN)} Lim {style('[A]', CYAN)} Alert {style('[T]', CYAN)} DE/EN {style('[X]', GOLD)} Rst {style('[B]', '\033[1;38;5;208m')} Fire"
+        )
+
+        key = read_key()
+        if key == "ctrl_c":
+            return "menu"
+        if key == "o":
+            prompt_watch_dirs(state)
+            save_settings(state)
+        elif key == "p":
+            state["ping_subnet"] = not state["ping_subnet"]
+            save_settings(state)
+        elif key == "i":
+            prompt_interval(state)
+            save_settings(state)
+        elif key == "g":
+            prompt_ignore_patterns(state)
+            save_settings(state)
+        elif key == "l":
+            prompt_max_files(state)
+            save_settings(state)
+        elif key == "a":
+            state["notifications"] = not state["notifications"]
+            set_notifications_enabled(state["notifications"])
+            save_settings(state)
+        elif key == "t":
+            set_language("en" if _LANG == "de" else "de")
+            save_settings(state)
+        elif key == "x":
+            clear_screen()
+            draw_nav_bar("settings")
+            draw_header(tr("VERGLEICHSSTAND NEU SETZEN", "RESET BASELINES"), tr("Aktueller Zustand wird als 'normal' gespeichert", "Current state will be saved as 'normal'"))
+            run_network_check(ping_subnet=state["ping_subnet"], reset=True)
+            run_file_checks(
+                state["watch_dirs"],
+                reset=True,
+                max_files=state["max_files"],
+                ignore_patterns=state["ignore_patterns"],
+            )
+            wait_for_enter(tr("Enter für zurück zu den Einstellungen...", "Press Enter to return to settings..."))
+        elif key == "b":
+            play_animated_banner()
+        else:
+            target = resolve_nav_key(key, "settings")
+            if target and target != "settings":
+                return target
+
+
+def prompt_export_events(events: list[dict[str, str]]) -> None:
+    """Exportiert die aktuell angezeigten Ereignisse in MD, JSON oder CSV."""
+    if not events:
+        print(style(tr("\n  Keine Einträge zum Exportieren vorhanden.", "\n  No entries available to export."), GOLD))
+        wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
+        return
+    print(style(tr("\n  Export-Format: [1] Markdown (.md)   [2] JSON (.json)   [3] CSV (.csv)", "\n  Export format: [1] Markdown (.md)   [2] JSON (.json)   [3] CSV (.csv)"), CYAN))
+    try:
+        choice = input(style(tr("  ╰─▸ Format (1-3, leer = abbrechen): ", "  ╰─▸ Format (1-3, blank = cancel): "), CYAN)).strip()
+    except (EOFError, KeyboardInterrupt):
+        return
+    fmt_map = {"1": "md", "2": "json", "3": "csv"}
+    fmt = fmt_map.get(choice)
+    if not fmt:
+        return
+    try:
+        raw_out = input(style(tr("  ╰─▸ Zieldatei (leer = Standard im Projektordner): ", "  ╰─▸ Target file (blank = default in project folder): "), CYAN)).strip()
+    except (EOFError, KeyboardInterrupt):
+        return
+    out_path = Path(raw_out) if raw_out else None
+    try:
+        saved = export_events(events, fmt, out_path)
+        print(style(tr(f"  ✓ {len(events)} Eintrag/Einträge exportiert nach: {saved}", f"  ✓ Exported {len(events)} entry/entries to: {saved}"), GREEN))
+    except OSError as error:
+        print(style(tr(f"  Fehler beim Export: {error}", f"  Export failed: {error}"), RED))
+    wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
+
+
+def history_screen(state: dict) -> str:
+    """Eigene interaktive Seite für das Ereignis-Protokoll."""
+    filters = ("alle", "alarme", "network", "files")
+    filter_idx = 0
+    search_query = ""
+    while True:
+        mode = filters[filter_idx]
+        filter_labels = {
+            "alle": tr("Alle", "All"),
+            "alarme": tr("Nur Alarme", "Alerts only"),
+            "network": tr("Heimnetz", "Network"),
+            "files": tr("Dateien", "Files"),
+        }
+        clear_screen()
+        draw_nav_bar("history")
+        total_events = count_events()
+        if mode == "alarme":
+            shown = load_events(alerts_only=True, search=search_query)
+        elif mode in ("network", "files"):
+            shown = load_events(kind=mode, search=search_query)
+        else:
+            shown = load_events(search=search_query)
+
+        search_info = f" · «{search_query}»" if search_query else ""
+        draw_header(
+            tr("VERLAUF & EREIGNIS-LOG", "HISTORY & EVENT LOG"),
+            tr(
+                f"{filter_labels[mode]}{search_info} · {len(shown)} von {total_events}",
+                f"{filter_labels[mode]}{search_info} · {len(shown)} of {total_events}",
+            ),
+        )
+        if not shown:
+            print(f"  {style('•', DIM)} {tr('Keine passenden Einträge vorhanden.', 'No matching entries found.')}\n")
+        else:
+            for item in reversed(shown[-18:]):
+                ts = item.get("timestamp", "")
+                level = item.get("level", "info")
+                msg = item.get("message", "")
+                if level == "alert":
+                    badge = style(tr("[ALARM]", "[ALERT]"), RED)
+                elif level == "warn":
+                    badge = style(tr("[HINW.]", "[WARN] "), GOLD)
+                else:
+                    badge = style("[INFO] ", GREEN)
+                print(f"  {style(ts, DIM)}  {badge} {msg}")
+            if len(shown) > 18:
+                print(style(tr(f"\n  … {len(shown) - 18} ältere Einträge in {DB_FILE.name}.", f"\n  … {len(shown) - 18} older entries in {DB_FILE.name}."), DIM))
+            print()
+
+        print_page_footer(
+            f"{style('[F]', CYAN)} {filter_labels[mode]}   {style('[S]', CYAN)} {tr('Suche', 'Search')}   {style('[E]', GREEN)} Export   {style('[R]', GREEN)} {tr('Neu', 'Refresh')}   {style('[C]', GOLD)} {tr('Leeren', 'Clear')}"
+        )
+        while True:
+            key = read_key()
+            if key == "ctrl_c":
+                return "menu"
+            if key == "f":
+                filter_idx = (filter_idx + 1) % len(filters)
+                break
+            if key == "s":
+                try:
+                    raw_q = input(style(tr("\n  ╰─▸ Suchtext (leer = Suche löschen): ", "\n  ╰─▸ Search text (blank = clear search): "), CYAN)).strip()
+                except (EOFError, KeyboardInterrupt):
+                    raw_q = search_query
+                search_query = raw_q
+                break
+            if key == "e":
+                prompt_export_events(shown)
+                break
+            if key == "r" or key == "enter":
+                break
+            if key == "c":
+                try:
+                    confirm = input(style(tr("\n  ╰─▸ Verlauf wirklich komplett leeren? (j/N): ", "\n  ╰─▸ Clear the entire event log? (y/N): "), GOLD)).strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    confirm = ""
+                if confirm in ("j", "y"):
+                    clear_events_file()
+                break
+            target = resolve_nav_key(key, "history")
+            if target and target != "history":
+                return target
+
+
+def interactive_menu(state: dict, choose_language: bool = True) -> int:
+    """Seiten-Router im eigenen Vollbild-Terminal."""
+    routes = {
+        "menu": main_menu_screen,
+        "network": network_screen,
+        "files": files_screen,
+        "full": full_check_screen,
+        "live": lambda s: run_live_watch(s, interactive=True),
+        "settings": settings_screen,
+        "history": history_screen,
+    }
+    enter_alt_screen()
+    try:
+        if choose_language:
+            picked = language_select_screen()
+            if picked is None:
+                return 0
+            set_language(picked)
+            save_settings(state)
+        play_animated_banner()
+        current = "menu"
+        while current != "quit":
+            handler = routes.get(current, main_menu_screen)
+            current = handler(state)
+        return 0
+    finally:
+        exit_alt_screen()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Watchman: Home Network & File Integrity Watcher (DE/EN).")
+    parser.add_argument("--lang", choices=("de", "en"), default=None, help="Sprache / Language (de or en).")
+    parser.add_argument("--network", action="store_true", help="Direkt nur den Heimnetz-Check ausführen / Run network check only.")
+    parser.add_argument("--files", action="store_true", help="Direkt nur den Datei-Tracker ausführen / Run file tracker only.")
+    parser.add_argument("--once", action="store_true", help="Einmal ohne Menü durchlaufen / Run once without menu.")
+    parser.add_argument("--watch", type=int, metavar="SEC", help="Dauerüberwachung starten / Start live watch.")
+    parser.add_argument("--ping-subnet", action="store_true", help="ARP-Tabelle per Ping-Sweep auffrischen / Refresh ARP via ping sweep.")
+    parser.add_argument("-d", "--dir", action="append", default=None, help="Ordner für den Datei-Tracker (mehrfach nutzbar) / Watched folder (repeatable).")
+    parser.add_argument("--ignore", default="", help="Kommagetrennte Ignorier-Muster / Comma-separated ignore patterns.")
+    parser.add_argument("--max-files", type=int, default=MAX_FILES, help=f"Maximale Dateianzahl / Max files (default: {MAX_FILES}).")
+    parser.add_argument("--export-logs", choices=("md", "json", "csv"), help="Ereignis-Log exportieren / Export event log.")
+    parser.add_argument("--export-out", default=None, help="Zielpfad für --export-logs / Target path for --export-logs.")
+    parser.add_argument("--notify", action="store_true", help="Native Benachrichtigungen aktivieren / Enable live notifications.")
+    parser.add_argument("--json", action="store_true", help="Maschinenlesbare JSON-Ausgabe für CLI-Scans / Emit JSON output for CLI scans.")
+    parser.add_argument("--reset-baseline", action="store_true", help="Vergleichsstand neu speichern / Reset baselines.")
+    args = parser.parse_args()
+
+    saved_settings = load_settings()
+    if args.lang:
+        set_language(args.lang)
+    elif isinstance(saved_settings.get("lang"), str):
+        set_language(str(saved_settings["lang"]))
+
+    if args.export_logs:
+        events = load_events()
+        out_path = Path(args.export_out) if args.export_out else None
+        saved = export_events(events, args.export_logs, out_path)
+        if args.json:
+            print(json.dumps({"exported": str(saved), "count": len(events)}, ensure_ascii=False))
+        else:
+            print(tr(f"Exportiert ({len(events)} Einträge): {saved}", f"Exported ({len(events)} entries): {saved}"))
+        return 0
+
+    if args.dir:
+        raw_dirs = args.dir
+    elif isinstance(saved_settings.get("watch_dirs"), list) and saved_settings["watch_dirs"]:
+        raw_dirs = [str(p) for p in saved_settings["watch_dirs"]]
+    else:
+        raw_dirs = ["."]
+
+    watch_dirs: list[Path] = []
+    for raw in raw_dirs:
+        resolved = Path(raw).expanduser().resolve()
+        if resolved not in watch_dirs:
+            watch_dirs.append(resolved)
+
+    default_ping = bool(saved_settings.get("ping_subnet", False))
+    default_interval = int(saved_settings.get("interval", 30)) if isinstance(saved_settings.get("interval"), int) else 30
+    default_ignore = (
+        [str(p) for p in saved_settings["ignore_patterns"]]
+        if isinstance(saved_settings.get("ignore_patterns"), list)
+        else []
+    )
+    default_max_files = int(saved_settings.get("max_files", MAX_FILES)) if isinstance(saved_settings.get("max_files"), int) else MAX_FILES
+    default_notify = bool(saved_settings.get("notifications", False))
+
+    state = {
+        "watch_dirs": watch_dirs,
+        "ping_subnet": bool(args.ping_subnet) or default_ping,
+        "interval": max(5, args.watch) if args.watch else max(5, default_interval),
+        "ignore_patterns": parse_ignore_patterns(args.ignore) if args.ignore else default_ignore,
+        "max_files": max(10, args.max_files) if args.max_files != MAX_FILES else max(10, default_max_files),
+        "notifications": bool(args.notify) or default_notify,
+    }
+    set_notifications_enabled(state["notifications"])
+
+    direct_mode = args.network or args.files or args.once or args.reset_baseline or args.watch is not None or args.json
+    if not direct_mode and sys.stdin.isatty() and sys.stdout.isatty():
+        return interactive_menu(state, choose_language=(args.lang is None))
+
+    if args.watch is not None:
+        run_live_watch(state)
+        return 0
+
+    run_net = args.network or not args.files
+    run_fil = args.files or not args.network
+
+    if args.json:
+        buf = io.StringIO()
+        net_result = None
+        file_result = None
+        with contextlib.redirect_stdout(buf):
+            if run_net:
+                active, new_cnt = run_network_check(ping_subnet=state["ping_subnet"], reset=args.reset_baseline)
+                net_result = {"active_devices": active, "new_devices": new_cnt}
+            if run_fil:
+                checked, changes = run_file_checks(
+                    state["watch_dirs"],
+                    reset=args.reset_baseline,
+                    max_files=state["max_files"],
+                    ignore_patterns=state["ignore_patterns"],
+                )
+                file_result = {
+                    "folders": [str(p) for p in state["watch_dirs"]],
+                    "checked_files": checked,
+                    "changes": changes,
+                }
+        print(
+            json.dumps(
+                {
+                    "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "language": _LANG,
+                    "network": net_result,
+                    "files": file_result,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    print()
+    draw_header("SCAN", datetime.now().strftime("%d.%m.%Y %H:%M:%S"))
+    if run_net:
+        run_network_check(ping_subnet=state["ping_subnet"], reset=args.reset_baseline)
+    if run_fil:
+        run_file_checks(
+            state["watch_dirs"],
+            reset=args.reset_baseline,
+            max_files=state["max_files"],
+            ignore_patterns=state["ignore_patterns"],
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

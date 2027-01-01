@@ -1,0 +1,52 @@
+# Watchman
+
+*Deutsche Dokumentation: [README.md](README.md)*
+
+An interactive, zero-dependency Python security watcher (bilingual **English / Deutsch**) combining a **home network check** and a **file integrity tracker** with a **language selector menu**, an **animated fire banner**, and **interactive terminal pages**.
+
+## Requirements
+
+- Python 3 (standard library only)
+- `arp` (and optionally `ping` for subnet sweeps)
+
+## Getting Started
+
+Run inside the project folder:
+
+```bash
+cd /path/to/watchman
+python3 watchman.py
+```
+
+On startup, a formatted **language selection menu** lets you pick `Deutsch` or `English` (navigate with `↑`/`↓`, `[1/2]`, and `Enter`, or skip straight via `--lang en` / `--lang de`). Afterward, a short **animated `WATCHMAN` fire banner** plays (`Ctrl+C` skips it; `[B]` replays it anytime). Switch directly between pages with a single keypress (`[1–6]`, `←`/`→`, `[M]` Menu, `[0]`/`[Q]` Exit):
+
+- **`[1]` Network Check** – reads the **ARP table** *(known devices on your local network)* and flags unknown new devices. *(Actions: `[R]` Scan, `[P]` Ping on/off, `[N]` Name device, `[X]` Reset baseline)*
+- **`[2]` File Tracker** – checks **file size & modification time** *(fast cache pre-check)* plus **SHA-256 hashes** across one or more folders and reports modified, new, or deleted files. *(Actions: `[R]` Scan, `[O]` Folders, `[G]` Ignore patterns, `[X]` Reset baseline)*
+- **`[3]` Full Check** – runs both checks together. *(Actions: `[R]` Scan again, `[P]` Ping, `[O]` Folders)*
+- **`[4]` Live Watch** – keeps checking every *N* seconds *(switch tabs anytime via `1–6`/`←`/`→`; `Ctrl+C` returns to the menu in interactive mode)*.
+- **`[5]` Settings** – folders (`[O]`), ping sweep (`[P]`), live interval (`[I]`), ignore patterns (`[G]`), file limit (`[L]`), live notifications (`[A]`), language toggle (`[T]`), baseline reset (`[X]`), and fire banner (`[B]`). Settings persist automatically in SQLite (`watchman.db`).
+- **`[6]` History** – logs alerts, IP changes, and file events with timestamps. *(Actions: `[F]` Filter, `[S]` Search, `[E]` Export MD/JSON/CSV, `[R]` Refresh, `[C]` Clear)*
+- **`[0]` Exit** – cleanly restores the normal terminal screen.
+
+New devices and file changes remain flagged until you explicitly confirm them via **`[X]`** (or `--reset-baseline`).
+
+### Direct CLI Usage (no menu)
+- Run once in English: `python3 watchman.py --lang en --once`
+- Live watch every 30 sec: `python3 watchman.py --watch 30`
+- Network check with ping sweep: `python3 watchman.py --network --ping-subnet`
+- Watch multiple folders: `python3 watchman.py --files -d /path/one -d /path/two`
+- Ignore patterns & file limit: `python3 watchman.py --files --ignore "*.log,*.tmp" --max-files 1000`
+- Export event logs: `python3 watchman.py --export-logs md --export-out /path/report.md`
+- JSON output for scripts/cron: `python3 watchman.py --once --json`
+- With live notifications (macOS): `python3 watchman.py --watch 30 --notify`
+- Reset baselines: `python3 watchman.py --reset-baseline`
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## Notice
+
+Use only on your own network and your own directories. Baselines and event logs are stored transaction-safely in SQLite (`watchman.db`, Python stdlib `sqlite3`); any existing legacy files (`known_devices.json`, `file_baseline.json`, `watchman_events.jsonl`) are migrated automatically on first run. The database and default exports (`watchman.db*`, `watchman_export_*`) stay local and are excluded via `.gitignore`.

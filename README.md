@@ -1,0 +1,53 @@
+# Watchman
+
+*English documentation: [README.en.md](README.en.md)*
+
+Ein interaktiver Sicherheits-Wächter auf Python-Basis (ohne externe Abhängigkeiten, zweisprachig **Deutsch / English**), der **Heimnetz-Check** und **Dateiänderungs-Tracker** mit **Sprachauswahl-Menü**, **animiertem Feuer-Banner** und **interaktiven Terminal-Seiten** vereint.
+
+## Voraussetzungen
+
+- Python 3 (nur Standardbibliothek)
+- `arp` (und optional `ping` für den Ping-Sweep)
+
+## Starten (mit interaktiven Seiten)
+
+Im Projektverzeichnis ausführen:
+
+```bash
+cd /pfad/zu/watchman
+python3 watchman.py
+```
+
+Beim Start erscheint ein formatiertes **Sprachauswahl-Menü** (`Deutsch` / `English`, steuerbar mit `↑`/`↓`, `[1/2]` und `Enter`; direkt überspringbar mit `--lang de` oder `--lang en`). Danach läuft ein kurzes **animiertes `WATCHMAN`-Feuer-Banner** (mit `Strg+C` überspringbar, jederzeit per `[B]` wiederholbar). Über die Navigationsleiste wechselst du direkt ohne Enter zwischen allen Seiten (`[1–6]`, `←`/`→`, `[M]` Menü, `[0]`/`[Q]` Beenden):
+
+- **`[1]` Heimnetz-Check** – liest die **ARP-Tabelle** *(bekannte Geräte im lokalen Netzwerk)* und meldet unbekannte neue Geräte. *(Aktionen: `[R]` Neu scannen, `[P]` Ping ein/aus, `[N]` Gerätenamen vergeben, `[X]` Basis neu setzen)*
+- **`[2]` Datei-Tracker** – vergleicht **Größe/Änderungszeit** *(Cache-Schnellprüfung)* sowie **SHA-256-Fingerabdrücke** für einen oder mehrere Ordner und meldet geänderte, neue oder gelöschte Dateien. *(Aktionen: `[R]` Neu, `[O]` Ordnerliste, `[G]` Ignorier-Muster, `[X]` Basis neu setzen)*
+- **`[3]` Komplett-Check** – führt beide Checks nacheinander aus. *(Aktionen: `[R]` Neu scannen, `[P]` Ping, `[O]` Ordner)*
+- **`[4]` Live-Überwachung** – läuft dauerhaft weiter und aktualisiert sich alle *N* Sekunden *(jederzeit per `1–6`/`←`/`→` umschaltbar; `Strg+C` kehrt im interaktiven Modus ins Menü zurück)*.
+- **`[5]` Einstellungen** – Ordner (`[O]`), Ping-Sweep (`[P]`), Live-Intervall (`[I]`), Ignorier-Muster (`[G]`), Datei-Limit (`[L]`), Live-Benachrichtigungen (`[A]`), Sprache (`[T]`), Vergleichsstand-Reset (`[X]`) und Feuer-Banner (`[B]`). Alle Einstellungen werden dauerhaft in SQLite (`watchman.db`) gespeichert.
+- **`[6]` Verlauf** – protokolliert Alarme, IP-Wechsel und Dateiänderungen mit Zeitstempel. *(Aktionen: `[F]` Filter, `[S]` Textsuche, `[E]` Export als MD/JSON/CSV, `[R]` Aktualisieren, `[C]` Leeren)*
+- **`[0]` Beenden** – kehrt sauber zur normalen Terminal-Ansicht zurück.
+
+Neue Geräte und Dateiänderungen bleiben so lange markiert, bis der Vergleichsstand bewusst per **`[X]`** (oder `--reset-baseline`) bestätigt wird.
+
+### Direkt per Befehl (ohne Menü)
+- Einmalig auf Englisch: `python3 watchman.py --lang en --once`
+- Einmalig beide Checks: `python3 watchman.py --once`
+- Dauerüberwachung alle 30 Sek.: `python3 watchman.py --watch 30`
+- Nur Heimnetz (mit Ping-Refresh): `python3 watchman.py --network --ping-subnet`
+- Mehrere Ordner überwachen: `python3 watchman.py --files -d /pfad/eins -d /pfad/zwei`
+- Mit Ignorier-Mustern & Limit: `python3 watchman.py --files --ignore "*.log,*.tmp" --max-files 1000`
+- Logs exportieren: `python3 watchman.py --export-logs md --export-out /pfad/bericht.md`
+- JSON-Ausgabe für Skripte/Cronjobs: `python3 watchman.py --once --json`
+- Mit Live-Benachrichtigungen (macOS): `python3 watchman.py --watch 30 --notify`
+- Vergleichsstand neu speichern: `python3 watchman.py --reset-baseline`
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## Hinweis
+
+Nur im eigenen Netzwerk und für eigene Verzeichnisse verwenden. Vergleichsstände und Ereignis-Logs werden transaktionssicher in SQLite (`watchman.db`, Python-Standardbibliothek `sqlite3`) gespeichert; vorhandene Alt-Dateien (`known_devices.json`, `file_baseline.json`, `watchman_events.jsonl`) werden beim ersten Start automatisch übernommen. Datenbank und Standard-Exporte (`watchman.db*`, `watchman_export_*`) bleiben lokal und sind per `.gitignore` ausgeschlossen.

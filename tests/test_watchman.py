@@ -1,0 +1,225 @@
+import contextlib
+import csv
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import watchman  # noqa: E402
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+class WatchmanTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmpdir.name)
+        self._orig = (
+            watchman.DB_FILE,
+            watchman.DEVICES_FILE,
+            watchman.BASELINE_FILE,
+            watchman.EVENTS_FILE,
+            watchman.read_arp_table,
+            watchman._LANG,
+            watchman._NOTIFICATIONS_ENABLED,
+        )
+        watchman.DB_FILE = self.tmp / "watchman.db"
+        watchman.DEVICES_FILE = self.tmp / "known_devices.json"
+        watchman.BASELINE_FILE = self.tmp / "file_baseline.json"
+        watchman.EVENTS_FILE = self.tmp / "watchman_events.jsonl"
+        watchman._INITIALIZED_DBS.clear()
+        watchman._ACTIVE_EVENT_KEYS.clear()
+        watchman.set_language("de")
+        watchman.set_notifications_enabled(False)
+
+    def tearDown(self) -> None:
+        (
+            watchman.DB_FILE,
+            watchman.DEVICES_FILE,
+            watchman.BASELINE_FILE,
+            watchman.EVENTS_FILE,
+            watchman.read_arp_table,
+            lang,
+            notify,
+        ) = self._orig
+        watchman.set_language(lang)
+        watchman.set_notifications_enabled(notify)
+        watchman._INITIALIZED_DBS.clear()
+        watchman._ACTIVE_EVENT_KEYS.clear()
+        self._tmpdir.cleanup()
+
+    def test_parse_arp_output_filters_broadcast_and_incomplete(self) -> None:
+        sample = "\n".join(
+            [
+                "router.local (192.168.1.1) at aa:b:cc:dd:ee:01 on en0 ifscope [ethernet]",
+                "? (192.168.1.25) at (incomplete) on en0 ifscope [ethernet]",
+                "? (224.0.0.251) at 01:00:5e:00:00:fb on en0 ifscope permanent",
+                "? (192.168.1.255) at ff:ff:ff:ff:ff:ff on en0 ifscope [ethernet]",
+            ]
+        )
+        parsed = watchman.parse_arp_output(sample)
+        self.assertEqual(
+            parsed,
+            {"aa:0b:cc:dd:ee:01": {"ip": "192.168.1.1", "hostname": "router.local"}},
+        )
+
+    def test_sqlite_wal_and_legacy_migration(self) -> None:
+        leg_dir = self.tmp / "legacy"
+        leg_dir.mkdir()
+        leg_file = leg_dir / "old.txt"
+        leg_file.write_text("legacy")
+        leg_hash = watchman.sha256_file(leg_file)
+
+        watchman.DEVICES_FILE.write_text(
+            json.dumps({"aa:bb:cc:dd:ee:01": {"ip": "192.168.1.1", "hostname": "router", "alias": "Main"}})
+        )
+        watchman.BASELINE_FILE.write_text(
+            json.dumps({str(leg_dir.resolve()): {"old.txt": leg_hash}})
+        )
+        watchman.EVENTS_FILE.write_text(
+            json.dumps({"timestamp": "2027-01-01 10:00:00", "kind": "network", "level": "info", "message": "Boot"}) + "\n"
+        )
+
+        self.assertEqual(watchman.load_devices()["aa:bb:cc:dd:ee:01"]["alias"], "Main")
+        self.assertEqual(watchman.load_folder_baseline(str(leg_dir.resolve()))["old.txt"]["sha256"], leg_hash)
+        self.assertEqual(watchman.count_events(), 1)
+        with watchman._open_db() as conn:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        self.assertEqual(mode.lower(), "wal")
+
+    def test_empty_folder_cache_ignore_and_persistent_alerts(self) -> None:
+        d1 = self.tmp / "alpha"
+        d2 = self.tmp / "beta"
+        d1.mkdir()
+        d2.mkdir()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(watchman.run_file_check(d1), (0, 0))
+        self.assertEqual(watchman.load_folder_baseline(str(d1.resolve())), {})
+
+        keep = d1 / "keep.txt"
+        keep.write_text("v1")
+        (d1 / "skip.log").write_text("noise")
+        (d2 / "other.txt").write_text("ok")
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(watchman.run_file_check(d1, ignore_patterns=["*.log"]), (1, 1))
+            self.assertEqual(watchman.run_file_check(d1, ignore_patterns=["*.log"]), (1, 1))
+            self.assertEqual(watchman.run_file_check(d2), (1, 0))
+            self.assertEqual(watchman.run_file_check(d1, reset=True, ignore_patterns=["*.log"]), (1, 0))
+
+        # Other folder stays intact after resetting d1
+        self.assertIn("other.txt", watchman.load_folder_baseline(str(d2.resolve())))
+
+        # Metadata cache hit
+        prev = watchman.load_folder_baseline(str(d1.resolve()))
+        _, _, stats = watchman.scan_folder(d1, previous=prev, ignore_patterns=["*.log"])
+        self.assertEqual(stats["cached"], 1)
+        self.assertEqual(stats["hashed"], 0)
+        self.assertEqual(stats["ignored"], 1)
+
+        # Touch same content -> re-hashes, no false alarm
+        future = time.time() + 10
+        os.utime(keep, (future, future))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(watchman.run_file_check(d1, ignore_patterns=["*.log"]), (1, 0))
+
+    def test_network_alerts_persist_and_aliases_survive_reset(self) -> None:
+        watchman.read_arp_table = lambda: {"aa:bb:cc:dd:ee:01": {"ip": "192.168.1.1", "hostname": "fritz.box"}}
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(watchman.run_network_check(False), (1, 0))
+        watchman.upsert_device("aa:bb:cc:dd:ee:01", "192.168.1.1", "fritz.box", "Router")
+
+        watchman.read_arp_table = lambda: {
+            "aa:bb:cc:dd:ee:01": {"ip": "192.168.1.1", "hostname": "fritz.box"},
+            "aa:bb:cc:dd:ee:02": {"ip": "192.168.1.42", "hostname": "guest"},
+        }
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(watchman.run_network_check(False), (2, 1))
+            self.assertEqual(watchman.run_network_check(False), (2, 1))
+        alerts = watchman.load_events(kind="network", alerts_only=True)
+        self.assertEqual(len(alerts), 1)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(watchman.run_network_check(False, reset=True), (2, 0))
+        self.assertEqual(watchman.load_devices()["aa:bb:cc:dd:ee:01"]["alias"], "Router")
+
+    def test_settings_persistence_and_event_search(self) -> None:
+        watchman.set_language("en")
+        state = {
+            "watch_dirs": [self.tmp],
+            "ping_subnet": True,
+            "interval": 45,
+            "ignore_patterns": ["*.log", "*.tmp"],
+            "max_files": 250,
+            "notifications": True,
+        }
+        watchman.save_settings(state)
+        loaded = watchman.load_settings()
+        self.assertEqual(loaded["lang"], "en")
+        self.assertEqual(loaded["watch_dirs"], [str(self.tmp)])
+        self.assertTrue(loaded["ping_subnet"])
+        self.assertEqual(loaded["interval"], 45)
+        self.assertEqual(loaded["ignore_patterns"], ["*.log", "*.tmp"])
+        self.assertEqual(loaded["max_files"], 250)
+        self.assertTrue(loaded["notifications"])
+
+        watchman.record_event("network", "alert", "New device: RouterGuest")
+        watchman.record_event("files", "warn", "File modified: notes.md")
+        self.assertEqual(len(watchman.load_events(search="routerguest")), 1)
+        self.assertEqual(len(watchman.load_events(kind="files", search="notes")), 1)
+        self.assertEqual(len(watchman.load_events(search="nonexistent")), 0)
+
+    def test_notifications_only_fire_on_new_alerts(self) -> None:
+        watchman.set_notifications_enabled(True)
+        with mock.patch.object(watchman, "send_notification", return_value=True) as mocked:
+            watchman.record_event("network", "info", "All good")
+            watchman.record_event("network", "alert", "Unknown MAC", event_key="k1")
+            watchman.record_event("network", "alert", "Unknown MAC", event_key="k1")
+            self.assertEqual(mocked.call_count, 1)
+
+    def test_exports_md_json_csv(self) -> None:
+        events = [{"timestamp": "2027-01-01 20:00:00", "kind": "network", "level": "alert", "message": "New device"}]
+        watchman.set_language("en")
+        p_md = watchman.export_events(events, "md", self.tmp / "out.md")
+        p_js = watchman.export_events(events, "json", self.tmp / "out.json")
+        p_csv = watchman.export_events(events, "csv", self.tmp / "out.csv")
+        self.assertIn("# Watchman Event Report", p_md.read_text(encoding="utf-8"))
+        self.assertEqual(len(json.loads(p_js.read_text(encoding="utf-8"))), 1)
+        with p_csv.open(encoding="utf-8") as fh:
+            rows = list(csv.reader(fh))
+        self.assertEqual(rows[0], ["timestamp", "kind", "level", "message"])
+        self.assertEqual(len(rows), 2)
+
+    def test_bilingual_nav_widths_and_language_box_alignment(self) -> None:
+        for lang in ("de", "en"):
+            watchman.set_language(lang)
+            for page in ("menu", "network", "files", "full", "live", "settings", "history"):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    watchman.draw_nav_bar(page)
+                line = ANSI_RE.sub("", buf.getvalue().splitlines()[0])
+                self.assertLessEqual(len(line), 80, f"{lang}/{page} exceeded 80 cols: {line}")
+
+        with mock.patch.object(watchman, "read_key", return_value="2"):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                picked = watchman.language_select_screen()
+        self.assertEqual(picked, "en")
+        clean_lines = [ANSI_RE.sub("", l) for l in buf.getvalue().splitlines() if l.strip()]
+        box_lines = [l for l in clean_lines if l.startswith(("  ╔", "  ║", "  ╚"))]
+        card_lines = [l for l in clean_lines if l.startswith(("  ╭", "  │", "  ╰"))]
+        self.assertEqual(len({len(l) for l in box_lines}), 1)
+        self.assertEqual(len({len(l) for l in card_lines}), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

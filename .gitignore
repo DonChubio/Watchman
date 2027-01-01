@@ -1,0 +1,14 @@
+# Lokale SQLite-Datenbank & Legacy-Dateien (enthalten Pfade/Gerätedaten)
+watchman.db
+watchman.db-wal
+watchman.db-shm
+watchman.db-journal
+file_baseline.json
+known_devices.json
+watchman_events.jsonl
+watchman_export_*
+
+# Python & macOS
+__pycache__/
+*.py[cod]
+.DS_Store
