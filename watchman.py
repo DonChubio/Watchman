@@ -390,6 +390,7 @@ def _open_db() -> sqlite3.Connection:
                     target TEXT NOT NULL,
                     selection TEXT NOT NULL,
                     sweep_status TEXT NOT NULL,
+                    arp_status TEXT NOT NULL DEFAULT 'unknown',
                     active_devices INTEGER NOT NULL,
                     new_devices INTEGER NOT NULL
                 );
@@ -400,6 +401,13 @@ def _open_db() -> sqlite3.Connection:
                 );
                 """
             )
+            network_scan_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(network_scans)").fetchall()
+            }
+            if "arp_status" not in network_scan_columns:
+                conn.execute(
+                    "ALTER TABLE network_scans ADD COLUMN arp_status TEXT NOT NULL DEFAULT 'unknown'"
+                )
             _migrate_legacy_json(conn)
             _INITIALIZED_DBS.add(DB_FILE)
     except Exception:
@@ -664,6 +672,7 @@ def record_network_scan(
     target: str,
     selection: str,
     sweep_status: str,
+    arp_status: str,
     active_devices: int,
     new_devices: int,
 ) -> None:
@@ -672,10 +681,10 @@ def record_network_scan(
         conn.execute(
             """
             INSERT INTO network_scans
-                (timestamp, target, selection, sweep_status, active_devices, new_devices)
-            VALUES (?, ?, ?, ?, ?, ?)
+                (timestamp, target, selection, sweep_status, arp_status, active_devices, new_devices)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (timestamp, target, selection, sweep_status, active_devices, new_devices),
+            (timestamp, target, selection, sweep_status, arp_status, active_devices, new_devices),
         )
         conn.execute(
             "DELETE FROM network_scans WHERE id NOT IN (SELECT id FROM network_scans ORDER BY id DESC LIMIT ?)",
@@ -686,7 +695,7 @@ def record_network_scan(
 def load_network_scan_events(search: str = "") -> list[dict[str, str]]:
     with _db_session() as conn:
         rows = conn.execute(
-            "SELECT timestamp, target, selection, sweep_status, active_devices, new_devices "
+            "SELECT timestamp, target, selection, sweep_status, arp_status, active_devices, new_devices "
             "FROM network_scans ORDER BY id ASC"
         ).fetchall()
     status_labels = {
@@ -695,6 +704,11 @@ def load_network_scan_events(search: str = "") -> list[dict[str, str]]:
         "skipped": tr("übersprungen", "skipped"),
         "unavailable": tr("nicht ermittelt", "unavailable"),
         "failed": tr("fehlgeschlagen", "failed"),
+    }
+    arp_status_labels = {
+        "success": tr("erfolgreich", "successful"),
+        "failed": tr("fehlgeschlagen", "failed"),
+        "unknown": tr("unbekannt", "unknown"),
     }
     items = []
     for row in rows:
@@ -707,8 +721,10 @@ def load_network_scan_events(search: str = "") -> list[dict[str, str]]:
             selected_by = tr("automatisch", "automatic")
         message = tr(
             f"Scan: {target} ({selected_by}) · Ping-Sweep {status_labels.get(row['sweep_status'], row['sweep_status'])} "
+            f"· ARP {arp_status_labels.get(row['arp_status'], row['arp_status'])} "
             f"· Geräte {row['active_devices']} · neu {row['new_devices']}",
             f"Scan: {target} ({selected_by}) · ping sweep {status_labels.get(row['sweep_status'], row['sweep_status'])} "
+            f"· ARP {arp_status_labels.get(row['arp_status'], row['arp_status'])} "
             f"· devices {row['active_devices']} · new {row['new_devices']}",
         )
         items.append(
@@ -1126,13 +1142,25 @@ def parse_arp_output(output: str) -> dict[str, dict[str, str]]:
     return devices
 
 
-def read_arp_table() -> dict[str, dict[str, str]]:
+def read_arp_table() -> tuple[dict[str, dict[str, str]], str]:
     try:
         result = subprocess.run(["arp", "-a"], capture_output=True, text=True, timeout=5, check=False)
     except (OSError, subprocess.SubprocessError) as error:
         print(style(tr(f"  Hinweis: `arp -a` konnte nicht ausgeführt werden ({error}).", f"  Note: Could not run `arp -a` ({error})."), GOLD))
-        return {}
-    return parse_arp_output(result.stdout)
+        return {}, "failed"
+    if result.returncode != 0:
+        detail = result.stderr.strip() or tr(
+            f"Exit-Code {result.returncode}",
+            f"exit status {result.returncode}",
+        )
+        print(
+            style(
+                tr(f"  Hinweis: `arp -a` ist fehlgeschlagen ({detail}).", f"  Note: `arp -a` failed ({detail})."),
+                GOLD,
+            )
+        )
+        return {}, "failed"
+    return parse_arp_output(result.stdout), "success"
 
 
 def run_network_check(
@@ -1203,10 +1231,11 @@ def run_network_check(
                 )
             )
 
-    current = read_arp_table()
+    current, arp_status = read_arp_table()
     if not current:
-        print(f"  {style('•', GOLD)} {tr('Keine Geräte in der ARP-Tabelle gefunden.', 'No devices found in the ARP table.')}\n")
-        record_network_scan(scan_target, selection, sweep_status, 0, 0)
+        if arp_status == "success":
+            print(f"  {style('•', GOLD)} {tr('Keine Geräte in der ARP-Tabelle gefunden.', 'No devices found in the ARP table.')}\n")
+        record_network_scan(scan_target, selection, sweep_status, arp_status, 0, 0)
         return (0, 0)
 
     known: dict[str, dict[str, str]] = {} if reset else load_devices()
@@ -1266,14 +1295,14 @@ def run_network_check(
             merged[mac] = entry
         save_devices(merged)
         print(style(f"  {tr('Gespeichert in', 'Saved to')}: {DB_FILE.name}\n", DIM))
-        record_network_scan(scan_target, selection, sweep_status, len(current), 0)
+        record_network_scan(scan_target, selection, sweep_status, arp_status, len(current), 0)
         return (len(current), 0)
 
     if new_macs:
         print(style(tr(f"  Hinweis: Neue Geräte bleiben markiert bis [X] Basis neu setzen ({DB_FILE.name}).", f"  Note: New devices stay flagged until [X] Reset baseline ({DB_FILE.name}).") + "\n", DIM))
     else:
         print(style(f"  {tr('Vergleichsstand', 'Baseline')}: {DB_FILE.name}\n", DIM))
-    record_network_scan(scan_target, selection, sweep_status, len(current), len(new_macs))
+    record_network_scan(scan_target, selection, sweep_status, arp_status, len(current), len(new_macs))
     return (len(current), len(new_macs))
 
 
@@ -2022,7 +2051,8 @@ def network_screen(state: dict) -> str:
                 state["ping_subnet"] = not state["ping_subnet"]
                 break
             if key == "n":
-                prompt_device_alias(read_arp_table())
+                current_devices, _ = read_arp_table()
+                prompt_device_alias(current_devices)
                 break
             if key == "x":
                 reset_next = True
