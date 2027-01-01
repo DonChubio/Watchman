@@ -121,6 +121,7 @@ BLUE = "\033[38;5;39m"
 GREEN = "\033[38;5;42m"
 GOLD = "\033[38;5;220m"
 RED = "\033[1;38;5;196m"
+ORANGE = "\033[1;38;5;208m"
 
 BANNER_LINES = (
     "██╗    ██╗ █████╗ ████████╗ ██████╗██╗  ██╗███╗   ███╗ █████╗ ███╗   ██╗",
@@ -1502,7 +1503,7 @@ def main_menu_screen(state: dict) -> str:
         print(f"  {style('[4]', GREEN)} {tr('Live-Überwachung       ', 'Live Watch             ')}{style(tr('→ Dauerüberwachung mit direktem Tab-Wechsel', '→ Continuous monitoring with tab switching'), DIM)}")
         print(f"  {style('[5]', GOLD)} {tr('Einstellungen          ', 'Settings               ')}{style(tr('→ Ordner, Ping, Muster, Sprache, Reset', '→ Folders, ping, patterns, language, reset'), DIM)}")
         print(f"  {style('[6]', CYAN)} {tr('Verlauf                ', 'History                ')}{style(tr('→ Ereignis-Protokoll, Filter & Export', '→ Event log, filters & export'), DIM)}")
-        print(f"  {style('[B]', '\033[1;38;5;208m')} {tr('Feuer-Banner           ', 'Fire Banner            ')}{style(tr('→ Start-Animation erneut abspielen', '→ Replay startup animation'), DIM)}")
+        print(f"  {style('[B]', ORANGE)} {tr('Feuer-Banner           ', 'Fire Banner            ')}{style(tr('→ Start-Animation erneut abspielen', '→ Replay startup animation'), DIM)}")
         print(f"  {style('[0]', DIM)} {tr('Beenden', 'Exit')}")
         print()
         print(style(tr("  Tipp: Tasten 1–6 oder ←/→ wechseln direkt ohne Enter.", "  Tip: Keys 1–6 or ←/→ switch directly without Enter."), DIM))
@@ -1706,10 +1707,10 @@ def settings_screen(state: dict) -> str:
         print(f"  {style('[A]', CYAN)} {tr('Live-Benachrichtigungen     ', 'Live notifications          ')}{notify_label}")
         print(f"  {style('[T]', CYAN)} {tr('Sprache wechseln            ', 'Switch language             ')}{style(lang_label, BOLD)}")
         print(f"  {style('[X]', GOLD)} {tr('Vergleichsstände neu setzen ', 'Reset baselines             ')}{style(tr('(Geräte & Dateien)', '(Devices & files)'), DIM)}")
-        print(f"  {style('[B]', '\033[1;38;5;208m')} {tr('Feuer-Banner abspielen      ', 'Replay fire banner          ')}{style(tr('(Start-Animation)', '(Startup animation)'), DIM)}")
+        print(f"  {style('[B]', ORANGE)} {tr('Feuer-Banner abspielen      ', 'Replay fire banner          ')}{style(tr('(Start-Animation)', '(Startup animation)'), DIM)}")
         print()
         print_page_footer(
-            f"{style('[O]', CYAN)} {tr('Ordner', 'Dir')} {style('[P]', CYAN)} Ping {style('[I]', CYAN)} {tr('Int.', 'Int.')} {style('[G]', CYAN)} {tr('Must.', 'Ign.')} {style('[L]', CYAN)} Lim {style('[A]', CYAN)} Alert {style('[T]', CYAN)} DE/EN {style('[X]', GOLD)} Rst {style('[B]', '\033[1;38;5;208m')} Fire"
+            f"{style('[O]', CYAN)} {tr('Ordner', 'Dir')} {style('[P]', CYAN)} Ping {style('[I]', CYAN)} {tr('Int.', 'Int.')} {style('[G]', CYAN)} {tr('Must.', 'Ign.')} {style('[L]', CYAN)} Lim {style('[A]', CYAN)} Alert {style('[T]', CYAN)} DE/EN {style('[X]', GOLD)} Rst {style('[B]', ORANGE)} Fire"
         )
 
         key = read_key()
