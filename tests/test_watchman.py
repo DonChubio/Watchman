@@ -128,6 +128,26 @@ class WatchmanTestCase(unittest.TestCase):
         self.assertEqual(watchman.security_posture_exit_code(report), 2)
         self.assertTrue(all("permission denied" in check["detail"] for check in report["checks"]))
 
+    def test_protected_folder_audit_detects_group_or_other_write_bits(self) -> None:
+        folder = self.tmp / "protected"
+        folder.mkdir()
+        file = folder / "shared.txt"
+        file.write_text("test")
+        file.chmod(0o666)
+        with mock.patch.object(watchman.sys, "platform", "darwin"):
+            result = watchman.audit_protected_directory(str(folder))
+        self.assertEqual(result["status"], "needs_attention")
+        self.assertIn("andere 1", result["detail"])
+
+    def test_protected_folder_audit_does_not_claim_acl_safety(self) -> None:
+        folder = self.tmp / "private"
+        folder.mkdir()
+        folder.chmod(0o700)
+        with mock.patch.object(watchman.sys, "platform", "darwin"):
+            result = watchman.audit_protected_directory(str(folder))
+        self.assertEqual(result["status"], "unknown")
+        self.assertIn("ACLs werden nicht ausgewertet", result["detail"])
+
     def test_security_audit_cli_emits_json_without_loading_settings(self) -> None:
         report: watchman.SecurityAuditReport = {
             "checked_at": "2027-01-02 00:00:00",
@@ -136,16 +156,26 @@ class WatchmanTestCase(unittest.TestCase):
             "checks": [],
             "summary": {"ok": 0, "needs_attention": 0, "unknown": 0, "unsupported": 0},
         }
+        protected_folder = self.tmp / "protected"
         with (
-            mock.patch.object(watchman.sys, "argv", ["watchman.py", "--security-audit", "--json"]),
+            mock.patch.object(
+                watchman.sys,
+                "argv",
+                ["watchman.py", "--security-audit", "--json", "--protect-dir", str(protected_folder)],
+            ),
             mock.patch.object(watchman, "load_settings") as load_settings,
-            mock.patch.object(watchman, "run_security_posture_check", return_value=report),
+            mock.patch.object(
+                watchman,
+                "run_security_posture_check",
+                return_value=report,
+            ) as audit,
             contextlib.redirect_stdout(io.StringIO()) as output,
         ):
             result = watchman.main()
         self.assertEqual(result, 0)
         self.assertEqual(json.loads(output.getvalue()), report)
         load_settings.assert_not_called()
+        audit.assert_called_once_with([str(protected_folder)])
 
     def test_detect_default_route_subnet_on_linux(self) -> None:
         results = [

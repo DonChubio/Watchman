@@ -46,6 +46,7 @@ Neue Geräte und Dateiänderungen bleiben so lange markiert, bis der Vergleichss
 - Vergleichsstand neu speichern: `python3 watchman.py --reset-baseline`
 - macOS-Sicherheitsstatus nur lesend prüfen: `python3 watchman.py --security-audit`
 - Sicherheitsbericht als JSON: `python3 watchman.py --security-audit --json`
+- Ordnerberechtigungen im Bericht ergänzen: `python3 watchman.py --security-audit --protect-dir ~/Documents --protect-dir ~/Pictures`
 
 ## Tests
 
@@ -57,6 +58,6 @@ python3 -m unittest discover -s tests -v
 
 Nur im eigenen Netzwerk und für eigene Verzeichnisse verwenden. Vergleichsstände und Ereignis-Logs werden transaktionssicher in SQLite (`watchman.db`, Python-Standardbibliothek `sqlite3`) gespeichert; vorhandene Alt-Dateien (`known_devices.json`, `file_baseline.json`, `watchman_events.jsonl`) werden beim ersten Start automatisch übernommen. Datenbank und Standard-Exporte (`watchman.db*`, `watchman_export_*`) bleiben lokal und sind per `.gitignore` ausgeschlossen.
 
-`--security-audit` prüft unter macOS lesend Firewall, FileVault und automatische Update-Prüfungen. Es ändert keine Systemeinstellungen, installiert keine Updates und benötigt keine Administratorrechte. Exit-Code `0` bedeutet alle Prüfungen OK, `1` mindestens ein Befund mit Handlungsbedarf und `2` mindestens eine nicht ermittelbare oder nicht unterstützte Prüfung ohne Befund mit Handlungsbedarf.
+`--security-audit` prüft unter macOS lesend Firewall, FileVault und automatische Update-Prüfungen. Mit wiederholtem `--protect-dir` lassen sich ausgewählte Ordner auf Gruppen-/Andere-Schreibbits prüfen. Die Ordnerprüfung ändert keine Rechte und bewertet keine macOS-ACLs; ein unauffälliger Modus-Bit-Befund gilt daher nicht als vollständiger Sicherheitsnachweis. Die Pfade werden nicht gespeichert und müssen bei jedem Aufruf angegeben werden. Der Audit installiert keine Updates und benötigt keine Administratorrechte. Exit-Code `0` bedeutet alle unterstützten Prüfungen OK, `1` mindestens ein Befund mit Handlungsbedarf und `2` mindestens eine nicht ermittelbare oder nicht unterstützte Prüfung ohne Befund mit Handlungsbedarf.
 
 Mit `--redact` werden Nachrichteninhalte in exportierten Ereignissen durch `[REDACTED]` ersetzt; Zeitstempel, Bereich und Stufe bleiben erhalten. Das Scan-Ziel (automatisch, Interface oder CIDR) wird in den Einstellungen gespeichert. `--interface` und `--subnet` überschreiben diese Auswahl nur für den aktuellen Aufruf. Ist ein gespeichertes Interface nicht verfügbar, zeigt Watchman einen Hinweis und verwendet die automatische Erkennung. Scan-Zusammenfassungen werden getrennt von Gerätealarmen gespeichert; die letzten 5.000 bleiben erhalten und erscheinen im Verlauf sowie im Export.

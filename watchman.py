@@ -28,6 +28,7 @@ import random
 import re
 import select
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -63,6 +64,7 @@ MAX_FILES = 500
 MAX_EVENTS = 500
 MAX_NETWORK_SCANS = 5_000
 MAX_PING_SWEEP_HOSTS = 254
+MAX_PROTECTED_FOLDER_ENTRIES = 10_000
 
 
 SecurityStatus = Literal["ok", "needs_attention", "unknown", "unsupported"]
@@ -1298,7 +1300,111 @@ def run_network_check(
     return (len(current), len(new_macs))
 
 
-def run_security_posture_check() -> SecurityAuditReport:
+def audit_protected_directory(raw_path: str) -> SecurityCheck:
+    path = Path(raw_path).expanduser()
+    label = tr("Ordner-Berechtigungen", "Folder permissions")
+    recommendation = tr(
+        "Schreibrechte und ACLs für diesen Ordner prüfen.",
+        "Review write permissions and ACLs for this folder.",
+    )
+    if sys.platform != "darwin":
+        return {
+            "id": f"protected_dir:{raw_path}",
+            "label": f"{label}: {raw_path}",
+            "status": "unsupported",
+            "detail": tr(
+                "Diese Ordnerprüfung wird derzeit nur unter macOS unterstützt.",
+                "This folder check is currently supported on macOS only.",
+            ),
+            "recommendation": recommendation,
+        }
+
+    try:
+        root_info = path.lstat()
+    except OSError as error:
+        return {
+            "id": f"protected_dir:{raw_path}",
+            "label": f"{label}: {path}",
+            "status": "unknown",
+            "detail": tr(f"Ordner nicht lesbar: {error}", f"Could not inspect folder: {error}"),
+            "recommendation": recommendation,
+        }
+    if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+        return {
+            "id": f"protected_dir:{raw_path}",
+            "label": f"{label}: {path}",
+            "status": "unknown",
+            "detail": tr(
+                "Pfad ist kein echtes Verzeichnis oder ein symbolischer Link.",
+                "Path is not a directory or is a symbolic link.",
+            ),
+            "recommendation": recommendation,
+        }
+
+    group_writable = 0
+    other_writable = 0
+    scanned = 0
+    incomplete = False
+
+    def inspect_mode(mode: int) -> None:
+        nonlocal group_writable, other_writable
+        if mode & stat.S_IWGRP:
+            group_writable += 1
+        if mode & stat.S_IWOTH:
+            other_writable += 1
+
+    scanned = 1
+    inspect_mode(root_info.st_mode)
+
+    def on_walk_error(_error: OSError) -> None:
+        nonlocal incomplete
+        incomplete = True
+
+    for current_root, dirs, files in os.walk(path, topdown=True, followlinks=False, onerror=on_walk_error):
+        for names in (dirs, files):
+            for name in names:
+                if scanned >= MAX_PROTECTED_FOLDER_ENTRIES:
+                    incomplete = True
+                    break
+                entry = Path(current_root) / name
+                try:
+                    info = entry.lstat()
+                except OSError:
+                    incomplete = True
+                    scanned += 1
+                    continue
+                scanned += 1
+                if not stat.S_ISLNK(info.st_mode):
+                    inspect_mode(info.st_mode)
+            if incomplete:
+                break
+        if incomplete:
+            break
+
+    if group_writable or other_writable:
+        status: SecurityStatus = "needs_attention"
+        detail = tr(
+            f"Schreibbits gefunden: Gruppe {group_writable}, andere {other_writable}; geprüft {scanned} Einträge.",
+            f"Write bits found: group {group_writable}, other users {other_writable}; inspected {scanned} entries.",
+        )
+    else:
+        status = "unknown"
+        detail = tr(
+            f"Keine Gruppen-/Andere-Schreibbits gefunden; geprüft {scanned} Einträge. ACLs werden nicht ausgewertet.",
+            f"No group/other write bits found; inspected {scanned} entries. ACLs are not evaluated.",
+        )
+    if incomplete:
+        detail += tr(" Prüfung unvollständig.", " Scan incomplete.")
+    return {
+        "id": f"protected_dir:{raw_path}",
+        "label": f"{label}: {path}",
+        "status": status,
+        "detail": detail,
+        "recommendation": recommendation if status != "ok" else "",
+    }
+
+
+def run_security_posture_check(protected_dirs: list[str] | None = None) -> SecurityAuditReport:
     checked_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     check_definitions = (
         (
@@ -1421,6 +1527,9 @@ def run_security_posture_check() -> SecurityAuditReport:
                     "recommendation": recommendation if status != "ok" else "",
                 }
             )
+
+    for protected_dir in protected_dirs or []:
+        checks.append(audit_protected_directory(protected_dir))
 
     statuses: tuple[SecurityStatus, ...] = ("ok", "needs_attention", "unknown", "unsupported")
     summary: dict[SecurityStatus, int] = {
@@ -2593,6 +2702,7 @@ def main() -> int:
     parser.add_argument("--files", action="store_true", help="Direkt nur den Datei-Tracker ausführen / Run file tracker only.")
     parser.add_argument("--once", action="store_true", help="Einmal ohne Menü durchlaufen / Run once without menu.")
     parser.add_argument("--security-audit", action="store_true", help="Nur lesende Sicherheitsprüfung des eigenen macOS-Geräts / Run a read-only security audit of this macOS device.")
+    parser.add_argument("--protect-dir", action="append", default=None, metavar="PATH", help="Ordnerberechtigungen im Sicherheitsbericht prüfen (mehrfach nutzbar) / Include folder permissions in the security report (repeatable).")
     parser.add_argument("--watch", type=int, metavar="SEC", help="Dauerüberwachung starten / Start live watch.")
     parser.add_argument("--ping-subnet", action="store_true", help="ARP-Tabelle per Ping-Sweep auffrischen / Refresh ARP via ping sweep.")
     network_target = parser.add_mutually_exclusive_group()
@@ -2636,12 +2746,15 @@ def main() -> int:
             parser.error("--security-audit cannot be combined with scan, export, or reset options.")
         if args.lang:
             set_language(args.lang)
-        report = run_security_posture_check()
+        report = run_security_posture_check(args.protect_dir)
         if args.json:
             print(json.dumps(report, indent=2, ensure_ascii=False))
         else:
             print_security_posture_report(report)
         return security_posture_exit_code(report)
+
+    if args.protect_dir:
+        parser.error("--protect-dir requires --security-audit.")
 
     if args.redact and not args.export_logs:
         parser.error("--redact requires --export-logs.")
