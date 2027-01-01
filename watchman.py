@@ -27,7 +27,6 @@ import os
 import random
 import re
 import select
-import socket
 import sqlite3
 import subprocess
 import sys
@@ -61,6 +60,7 @@ IGNORE_FILES = {
 }
 MAX_FILES = 500
 MAX_EVENTS = 500
+MAX_PING_SWEEP_HOSTS = 254
 
 # Merkt sich, welche DB-Datei bereits initialisiert wurde
 _INITIALIZED_DBS: set[Path] = set()
@@ -675,7 +675,12 @@ def clear_events_file() -> None:
     _ACTIVE_EVENT_KEYS.clear()
 
 
-def export_events(events: list[dict[str, str]], fmt: str, out_path: Path | None = None) -> Path:
+def export_events(
+    events: list[dict[str, str]],
+    fmt: str,
+    out_path: Path | None = None,
+    redact: bool = False,
+) -> Path:
     """Exportiert Ereignisse als Markdown (.md), JSON (.json) oder CSV (.csv)."""
     ext = fmt.lower().lstrip(".")
     if ext not in ("md", "json", "csv"):
@@ -686,17 +691,21 @@ def export_events(events: list[dict[str, str]], fmt: str, out_path: Path | None 
     else:
         out_path = out_path.expanduser().resolve()
 
+    export_items = [
+        {**item, "message": "[REDACTED]"} if redact else item
+        for item in events
+    ]
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(f"{out_path.suffix}.tmp")
     try:
         if ext == "json":
             with tmp_path.open("w", encoding="utf-8") as file:
-                json.dump(events, file, indent=2, ensure_ascii=False)
+                json.dump(export_items, file, indent=2, ensure_ascii=False)
         elif ext == "csv":
             with tmp_path.open("w", encoding="utf-8", newline="") as file:
                 writer = csv.writer(file)
                 writer.writerow(["timestamp", "kind", "level", "message"])
-                for item in events:
+                for item in export_items:
                     writer.writerow([
                         item.get("timestamp", ""),
                         item.get("kind", ""),
@@ -708,12 +717,12 @@ def export_events(events: list[dict[str, str]], fmt: str, out_path: Path | None 
                 tr("# Watchman Ereignis-Bericht", "# Watchman Event Report"),
                 "",
                 f"{tr('Erstellt', 'Generated')}: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  ",
-                f"{tr('Einträge', 'Entries')}: {len(events)}",
+                f"{tr('Einträge', 'Entries')}: {len(export_items)}",
                 "",
                 tr("| Zeitstempel | Bereich | Stufe | Nachricht |", "| Timestamp | Scope | Level | Message |"),
                 "| --- | --- | --- | --- |",
             ]
-            for item in events:
+            for item in export_items:
                 ts = str(item.get("timestamp", "")).replace("|", "\\|")
                 kind = str(item.get("kind", "")).replace("|", "\\|")
                 level = str(item.get("level", "")).replace("|", "\\|")
@@ -746,13 +755,100 @@ def format_device_name(info: dict[str, str], known_info: dict[str, str] | None =
 # Modul 1: Heimnetz- / IP-Scanner (ARP-Tabelle + optionaler Ping-Sweep)
 # ---------------------------------------------------------------------------
 
-def detect_local_ip() -> str | None:
+def _parse_ipv4_interface(value: str) -> ipaddress.IPv4Interface | None:
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect(("192.0.2.1", 80))
-            return sock.getsockname()[0]
-    except OSError:
+        interface = ipaddress.ip_interface(value.strip())
+    except ValueError:
         return None
+    if not isinstance(interface, ipaddress.IPv4Interface):
+        return None
+    if (
+        interface.ip.is_loopback
+        or interface.ip.is_link_local
+        or interface.ip.is_unspecified
+        or interface.ip.is_multicast
+    ):
+        return None
+    return interface
+
+
+def detect_local_interface() -> ipaddress.IPv4Interface | None:
+    """Findet die IPv4-Schnittstelle, über die die Standardroute läuft."""
+    try:
+        if sys.platform == "darwin":
+            route_result = subprocess.run(
+                ["route", "-n", "get", "default"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            )
+            interface_match = re.search(r"^\s*interface:\s*(\S+)", route_result.stdout, re.MULTILINE)
+            if not interface_match:
+                return None
+            config = subprocess.run(
+                ["ifconfig", interface_match.group(1)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            )
+            address_match = re.search(
+                r"^\s*inet\s+(\d+(?:\.\d+){3})\s+netmask\s+(0x[0-9a-fA-F]+|\d+(?:\.\d+){3})",
+                config.stdout,
+                re.MULTILINE,
+            )
+            if not address_match:
+                return None
+            address, netmask = address_match.groups()
+            if netmask.startswith("0x"):
+                netmask = str(ipaddress.IPv4Address(int(netmask, 16)))
+            return _parse_ipv4_interface(f"{address}/{netmask}")
+
+        if sys.platform.startswith("win"):
+            command = (
+                "$route = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' "
+                "| Sort-Object RouteMetric | Select-Object -First 1; "
+                "if ($route) { "
+                "$address = Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $route.InterfaceIndex "
+                "| Where-Object { $_.AddressState -eq 'Preferred' } | Select-Object -First 1; "
+                "if ($address) { '{0}/{1}' -f $address.IPAddress, $address.PrefixLength } }"
+            )
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            )
+            return _parse_ipv4_interface(result.stdout)
+
+        if sys.platform.startswith("linux"):
+            route_result = subprocess.run(
+                ["ip", "-o", "-4", "route", "get", "192.0.2.1"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            )
+            device_match = re.search(r"\bdev\s+(\S+)", route_result.stdout)
+            source_match = re.search(r"\bsrc\s+(\d+(?:\.\d+){3})", route_result.stdout)
+            if not device_match or not source_match:
+                return None
+            addresses = subprocess.run(
+                ["ip", "-o", "-4", "addr", "show", "dev", device_match.group(1)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            )
+            for cidr in re.findall(r"\binet\s+(\d+(?:\.\d+){3}/\d+)", addresses.stdout):
+                interface = _parse_ipv4_interface(cidr)
+                if interface and str(interface.ip) == source_match.group(1):
+                    return interface
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return None
 
 
 def ping_host(ip: str) -> None:
@@ -765,9 +861,24 @@ def ping_host(ip: str) -> None:
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
-def ping_local_subnet(local_ip: str) -> None:
-    network = ipaddress.ip_network(f"{local_ip}/24", strict=False)
-    hosts = [str(host) for host in network.hosts() if str(host) != local_ip]
+def ping_local_subnet(local_interface: ipaddress.IPv4Interface) -> None:
+    network = local_interface.network
+    hosts: list[str] = []
+    for host in network.hosts():
+        if host == local_interface.ip:
+            continue
+        if len(hosts) >= MAX_PING_SWEEP_HOSTS:
+            print(
+                style(
+                    tr(
+                        f"  Ping-Sweep übersprungen: Subnetz hat mehr als {MAX_PING_SWEEP_HOSTS} mögliche Ziele.",
+                        f"  Ping sweep skipped: subnet has more than {MAX_PING_SWEEP_HOSTS} possible targets.",
+                    ),
+                    GOLD,
+                )
+            )
+            return
+        hosts.append(str(host))
     print(f"  {style('●', CYAN)} {tr('Aktualisiere Heimnetz-Liste', 'Refreshing local network list')} ({network})...")
     with concurrent.futures.ThreadPoolExecutor(max_workers=40) as executor:
         list(executor.map(ping_host, hosts))
@@ -810,11 +921,19 @@ def run_network_check(ping_subnet: bool, reset: bool = False) -> tuple[int, int]
     print(style("╰──────────────────────────────────────────────────────", CYAN))
 
     if ping_subnet:
-        local_ip = detect_local_ip()
-        if local_ip:
-            ping_local_subnet(local_ip)
+        local_interface = detect_local_interface()
+        if local_interface:
+            ping_local_subnet(local_interface)
         else:
-            print(style(tr("  Hinweis: Lokale IP unbekannt (Ping-Sweep übersprungen).", "  Note: Local IP unknown (ping sweep skipped)."), GOLD))
+            print(
+                style(
+                    tr(
+                        "  Hinweis: Subnetz der Standardroute unbekannt (Ping-Sweep übersprungen).",
+                        "  Note: Could not determine default-route subnet (ping sweep skipped).",
+                    ),
+                    GOLD,
+                )
+            )
 
     current = read_arp_table()
     if not current:
@@ -1779,8 +1898,19 @@ def prompt_export_events(events: list[dict[str, str]]) -> None:
         return
     out_path = Path(raw_out) if raw_out else None
     try:
-        saved = export_events(events, fmt, out_path)
-        print(style(tr(f"  ✓ {len(events)} Eintrag/Einträge exportiert nach: {saved}", f"  ✓ Exported {len(events)} entry/entries to: {saved}"), GREEN))
+        redact_answer = input(
+            style(
+                tr("  ╰─▸ Nachrichten-Details schwärzen? [j/N]: ", "  ╰─▸ Redact message details? [y/N]: "),
+                CYAN,
+            )
+        ).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return
+    redact = redact_answer in ("j", "y")
+    try:
+        saved = export_events(events, fmt, out_path, redact=redact)
+        redacted_note = tr(" (Nachrichten geschwärzt)", " (messages redacted)") if redact else ""
+        print(style(tr(f"  ✓ {len(events)} Eintrag/Einträge{redacted_note} exportiert nach: {saved}", f"  ✓ Exported {len(events)} entry/entries{redacted_note} to: {saved}"), GREEN))
     except OSError as error:
         print(style(tr(f"  Fehler beim Export: {error}", f"  Export failed: {error}"), RED))
     wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
@@ -1912,10 +2042,14 @@ def main() -> int:
     parser.add_argument("--max-files", type=int, default=MAX_FILES, help=f"Maximale Dateianzahl / Max files (default: {MAX_FILES}).")
     parser.add_argument("--export-logs", choices=("md", "json", "csv"), help="Ereignis-Log exportieren / Export event log.")
     parser.add_argument("--export-out", default=None, help="Zielpfad für --export-logs / Target path for --export-logs.")
+    parser.add_argument("--redact", action="store_true", help="Nachrichten im Ereignis-Export schwärzen / Redact event export messages.")
     parser.add_argument("--notify", action="store_true", help="Native Benachrichtigungen aktivieren / Enable live notifications.")
     parser.add_argument("--json", action="store_true", help="Maschinenlesbare JSON-Ausgabe für CLI-Scans / Emit JSON output for CLI scans.")
     parser.add_argument("--reset-baseline", action="store_true", help="Vergleichsstand neu speichern / Reset baselines.")
     args = parser.parse_args()
+
+    if args.redact and not args.export_logs:
+        parser.error("--redact requires --export-logs.")
 
     saved_settings = load_settings()
     if args.lang:
@@ -1926,11 +2060,12 @@ def main() -> int:
     if args.export_logs:
         events = load_events()
         out_path = Path(args.export_out) if args.export_out else None
-        saved = export_events(events, args.export_logs, out_path)
+        saved = export_events(events, args.export_logs, out_path, redact=args.redact)
         if args.json:
-            print(json.dumps({"exported": str(saved), "count": len(events)}, ensure_ascii=False))
+            print(json.dumps({"exported": str(saved), "count": len(events), "redacted": args.redact}, ensure_ascii=False))
         else:
-            print(tr(f"Exportiert ({len(events)} Einträge): {saved}", f"Exported ({len(events)} entries): {saved}"))
+            redacted_note = tr(" (Nachrichten geschwärzt)", " (messages redacted)") if args.redact else ""
+            print(tr(f"Exportiert ({len(events)} Einträge){redacted_note}: {saved}", f"Exported ({len(events)} entries){redacted_note}: {saved}"))
         return 0
 
     if args.dir:
