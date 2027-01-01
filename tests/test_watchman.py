@@ -134,7 +134,10 @@ class WatchmanTestCase(unittest.TestCase):
         file = folder / "shared.txt"
         file.write_text("test")
         file.chmod(0o666)
-        with mock.patch.object(watchman.sys, "platform", "darwin"):
+        with (
+            mock.patch.object(watchman.sys, "platform", "darwin"),
+            mock.patch.object(watchman, "_count_macos_acl_entries", return_value=(0, True)),
+        ):
             result = watchman.audit_protected_directory(str(folder))
         self.assertEqual(result["status"], "needs_attention")
         self.assertIn("andere 1", result["detail"])
@@ -143,10 +146,67 @@ class WatchmanTestCase(unittest.TestCase):
         folder = self.tmp / "private"
         folder.mkdir()
         folder.chmod(0o700)
-        with mock.patch.object(watchman.sys, "platform", "darwin"):
+        with (
+            mock.patch.object(watchman.sys, "platform", "darwin"),
+            mock.patch.object(watchman, "_count_macos_acl_entries", return_value=(1, True)),
+        ):
             result = watchman.audit_protected_directory(str(folder))
         self.assertEqual(result["status"], "unknown")
-        self.assertIn("ACLs werden nicht ausgewertet", result["detail"])
+        self.assertIn("ACLs auf 1 Objekten", result["detail"])
+
+    def test_protected_folder_audit_reports_clean_modes_when_no_acls_exist(self) -> None:
+        folder = self.tmp / "private"
+        folder.mkdir()
+        folder.chmod(0o700)
+        with (
+            mock.patch.object(watchman.sys, "platform", "darwin"),
+            mock.patch.object(watchman, "_count_macos_acl_entries", return_value=(0, True)),
+        ):
+            result = watchman.audit_protected_directory(str(folder))
+        self.assertEqual(result["status"], "ok")
+        self.assertIn("Keine ACLs erkannt", result["detail"])
+
+    def test_protected_folder_audit_marks_entry_limit_as_incomplete(self) -> None:
+        folder = self.tmp / "private"
+        folder.mkdir()
+        (folder / "first.txt").write_text("first")
+        (folder / "second.txt").write_text("second")
+        folder.chmod(0o700)
+        with (
+            mock.patch.object(watchman.sys, "platform", "darwin"),
+            mock.patch.object(watchman, "MAX_PROTECTED_FOLDER_ENTRIES", 2),
+            mock.patch.object(watchman, "_count_macos_acl_entries", return_value=(0, True)),
+        ):
+            result = watchman.audit_protected_directory(str(folder))
+        self.assertEqual(result["status"], "unknown")
+        self.assertIn("Limit erreicht: ja", result["detail"])
+        self.assertIn("geprüft 2 Einträge", result["detail"])
+
+    def test_macos_acl_audit_detects_acl_marker(self) -> None:
+        with mock.patch.object(
+            watchman.subprocess,
+            "run",
+            return_value=mock.Mock(
+                returncode=0,
+                stdout="-rw-r--r--+  1 user  staff  4 Jan  2 00:00 document.txt\n",
+                stderr="",
+            ),
+        ) as run:
+            count, complete = watchman._count_macos_acl_entries([Path("/Users/user/document.txt")])
+        self.assertEqual(count, 1)
+        self.assertTrue(complete)
+        self.assertEqual(run.call_args.args[0][:2], ["/bin/ls", "-lde"])
+
+    def test_protected_folder_profiles_persist_and_read_without_writes(self) -> None:
+        folder = self.tmp / "protected"
+        folder.mkdir()
+        watchman.save_settings({"protected_dirs": [folder]})
+        mtime_before = watchman.DB_FILE.stat().st_mtime_ns
+        folders, error = watchman.load_protected_directories_read_only()
+        mtime_after = watchman.DB_FILE.stat().st_mtime_ns
+        self.assertIsNone(error)
+        self.assertEqual(folders, [str(folder)])
+        self.assertEqual(mtime_before, mtime_after)
 
     def test_security_audit_cli_emits_json_without_loading_settings(self) -> None:
         report: watchman.SecurityAuditReport = {
@@ -166,6 +226,11 @@ class WatchmanTestCase(unittest.TestCase):
             mock.patch.object(watchman, "load_settings") as load_settings,
             mock.patch.object(
                 watchman,
+                "load_protected_directories_read_only",
+                return_value=(["/saved/protected"], None),
+            ),
+            mock.patch.object(
+                watchman,
                 "run_security_posture_check",
                 return_value=report,
             ) as audit,
@@ -175,7 +240,7 @@ class WatchmanTestCase(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(json.loads(output.getvalue()), report)
         load_settings.assert_not_called()
-        audit.assert_called_once_with([str(protected_folder)])
+        audit.assert_called_once_with(["/saved/protected", str(protected_folder)])
 
     def test_detect_default_route_subnet_on_linux(self) -> None:
         results = [

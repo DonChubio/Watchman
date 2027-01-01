@@ -614,6 +614,7 @@ def save_settings(state: dict) -> None:
     payload = {
         "lang": _LANG,
         "watch_dirs": [str(p) for p in state.get("watch_dirs", [])],
+        "protected_dirs": [str(p) for p in state.get("protected_dirs", [])],
         "ping_subnet": bool(state.get("ping_subnet", False)),
         "network_target_mode": str(state.get("network_target_mode", "auto")),
         "network_target_value": str(state.get("network_target_value", "")),
@@ -1300,8 +1301,90 @@ def run_network_check(
     return (len(current), len(new_macs))
 
 
+_MACOS_ACL_MARKER_PATTERN = re.compile(r"^[bcdlps-][rwxStTs-]{9}\+")
+
+
+def _count_macos_acl_entries(paths: list[Path]) -> tuple[int, bool]:
+    acl_count = 0
+    for offset in range(0, len(paths), 64):
+        batch = paths[offset : offset + 64]
+        try:
+            result = subprocess.run(
+                ["/bin/ls", "-lde", *[str(path) for path in batch]],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return acl_count, False
+        if result.returncode != 0:
+            return acl_count, False
+        acl_count += sum(
+            _MACOS_ACL_MARKER_PATTERN.match(line) is not None
+            for line in (result.stdout or "").splitlines()
+        )
+    return acl_count, True
+
+
+def load_protected_directories_read_only() -> tuple[list[str], SecurityCheck | None]:
+    if not DB_FILE.exists():
+        return [], None
+    try:
+        connection = sqlite3.connect(f"{DB_FILE.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            row = connection.execute(
+                "SELECT value FROM settings WHERE key = ?",
+                ("protected_dirs",),
+            ).fetchone()
+        finally:
+            connection.close()
+    except sqlite3.Error as error:
+        return [], {
+            "id": "protected_dir_profile",
+            "label": tr("Profil geschützter Ordner", "Protected folder profile"),
+            "status": "unknown",
+            "detail": tr(
+                f"Profil konnte nicht lesend geladen werden: {error}",
+                f"Could not read the saved profile: {error}",
+            ),
+            "recommendation": tr(
+                "Datenbank und Ordnerauswahl prüfen.",
+                "Check the database and folder selection.",
+            ),
+        }
+
+    if row is None:
+        return [], None
+    try:
+        value = json.loads(row[0])
+    except (TypeError, json.JSONDecodeError) as error:
+        value = None
+        detail = tr(
+            f"Gespeicherte Ordnerliste ist ungültig: {error}",
+            f"Saved folder list is invalid: {error}",
+        )
+    else:
+        detail = tr(
+            "Gespeicherte Ordnerliste hat ein ungültiges Format.",
+            "Saved folder list has an invalid format.",
+        )
+    if not isinstance(value, list) or any(not isinstance(path, str) for path in value):
+        return [], {
+            "id": "protected_dir_profile",
+            "label": tr("Profil geschützter Ordner", "Protected folder profile"),
+            "status": "unknown",
+            "detail": detail,
+            "recommendation": tr(
+                "Ordnerprofil in den Einstellungen erneut speichern.",
+                "Save the folder profile again in Settings.",
+            ),
+        }
+    return value, None
+
+
 def audit_protected_directory(raw_path: str) -> SecurityCheck:
-    path = Path(raw_path).expanduser()
+    path = Path(raw_path).expanduser().absolute()
     label = tr("Ordner-Berechtigungen", "Folder permissions")
     recommendation = tr(
         "Schreibrechte und ACLs für diesen Ordner prüfen.",
@@ -1343,8 +1426,11 @@ def audit_protected_directory(raw_path: str) -> SecurityCheck:
 
     group_writable = 0
     other_writable = 0
-    scanned = 0
+    scanned = 1
     incomplete = False
+    limit_reached = False
+    scan_errors = 0
+    acl_paths = [path]
 
     def inspect_mode(mode: int) -> None:
         nonlocal group_writable, other_writable
@@ -1353,48 +1439,76 @@ def audit_protected_directory(raw_path: str) -> SecurityCheck:
         if mode & stat.S_IWOTH:
             other_writable += 1
 
-    scanned = 1
     inspect_mode(root_info.st_mode)
 
-    def on_walk_error(_error: OSError) -> None:
-        nonlocal incomplete
-        incomplete = True
-
-    for current_root, dirs, files in os.walk(path, topdown=True, followlinks=False, onerror=on_walk_error):
-        for names in (dirs, files):
-            for name in names:
-                if scanned >= MAX_PROTECTED_FOLDER_ENTRIES:
-                    incomplete = True
-                    break
-                entry = Path(current_root) / name
-                try:
-                    info = entry.lstat()
-                except OSError:
-                    incomplete = True
+    pending = [path]
+    while pending:
+        current = pending.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if scanned >= MAX_PROTECTED_FOLDER_ENTRIES:
+                        incomplete = True
+                        limit_reached = True
+                        pending.clear()
+                        break
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        incomplete = True
+                        scan_errors += 1
+                        scanned += 1
+                        continue
                     scanned += 1
-                    continue
-                scanned += 1
-                if not stat.S_ISLNK(info.st_mode):
-                    inspect_mode(info.st_mode)
-            if incomplete:
-                break
-        if incomplete:
+                    if not stat.S_ISLNK(info.st_mode):
+                        inspect_mode(info.st_mode)
+                        entry_path = Path(entry.path)
+                        acl_paths.append(entry_path)
+                        if stat.S_ISDIR(info.st_mode):
+                            pending.append(entry_path)
+        except OSError:
+            incomplete = True
+            scan_errors += 1
+        if limit_reached:
             break
 
+    acl_count, acl_complete = _count_macos_acl_entries(acl_paths)
     if group_writable or other_writable:
         status: SecurityStatus = "needs_attention"
         detail = tr(
             f"Schreibbits gefunden: Gruppe {group_writable}, andere {other_writable}; geprüft {scanned} Einträge.",
             f"Write bits found: group {group_writable}, other users {other_writable}; inspected {scanned} entries.",
         )
+        if acl_count:
+            detail += tr(
+                f" ACLs auf {acl_count} Einträgen; Rechte nicht ausgewertet.",
+                f" ACLs found on {acl_count} entries; ACL rights not evaluated.",
+            )
     else:
-        status = "unknown"
         detail = tr(
-            f"Keine Gruppen-/Andere-Schreibbits gefunden; geprüft {scanned} Einträge. ACLs werden nicht ausgewertet.",
-            f"No group/other write bits found; inspected {scanned} entries. ACLs are not evaluated.",
+            f"Keine Gruppen-/Andere-Schreibbits gefunden; geprüft {scanned} Einträge.",
+            f"No group/other write bits found; inspected {scanned} entries.",
         )
+        if acl_count:
+            status = "unknown"
+            detail += tr(
+                f" ACLs auf {acl_count} Objekten gefunden; Rechte nicht ausgewertet.",
+                f" ACLs found on {acl_count} entries; ACL rights not evaluated.",
+            )
+        elif incomplete or not acl_complete:
+            status = "unknown"
+            if not acl_complete:
+                detail += tr(" ACL-Prüfung unvollständig.", " ACL inspection incomplete.")
+        else:
+            status = "ok"
+            detail += tr(" Keine ACLs erkannt.", " No ACLs detected.")
     if incomplete:
-        detail += tr(" Prüfung unvollständig.", " Scan incomplete.")
+        detail += tr(
+            f" Prüfung unvollständig (Zugriffsfehler {scan_errors}, Limit erreicht: {'ja' if limit_reached else 'nein'}).",
+            f" Scan incomplete (access errors: {scan_errors}, entry limit reached: {'yes' if limit_reached else 'no'}).",
+        )
+    if not acl_complete and (group_writable or other_writable):
+        detail += tr(" ACL-Prüfung unvollständig.", " ACL inspection incomplete.")
     return {
         "id": f"protected_dir:{raw_path}",
         "label": f"{label}: {path}",
@@ -2046,6 +2160,64 @@ def prompt_watch_dirs(state: dict) -> None:
                     wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
 
 
+def prompt_protected_dirs(state: dict) -> None:
+    folders: list[Path] = state.setdefault("protected_dirs", [])
+    while True:
+        clear_screen()
+        draw_nav_bar("settings")
+        draw_header(tr("GESCHÜTZTE ORDNER", "PROTECTED FOLDERS"), tr("Nur lesende Rechteprüfung", "Read-only permission audit"))
+        for idx, folder in enumerate(folders, start=1):
+            exists = style("OK", GREEN) if folder.is_dir() else style(tr("FEHLT", "MISSING"), RED)
+            print(f"  {style(f'[{idx}]', CYAN)} {folder}  {style(f'({exists})', DIM)}")
+        print()
+        print(
+            f"  {style('[+]', GREEN)} {tr('Ordner hinzufügen', 'Add folder')}   "
+            f"{style('[-]', GOLD)} {tr('Ordner entfernen', 'Remove folder')}   "
+            f"{style('[Enter]', DIM)} {tr('Zurück', 'Back')}"
+        )
+        key = read_key()
+        if key in ("ctrl_c", "enter", "esc", "q", "0"):
+            return
+        if key == "+":
+            try:
+                raw = input(
+                    style(
+                        tr("\n  ╰─▸ Ordnerpfad hinzufügen (leer = abbrechen): ", "\n  ╰─▸ Folder path to add (blank = cancel): "),
+                        CYAN,
+                    )
+                ).strip()
+            except (EOFError, KeyboardInterrupt):
+                return
+            if raw:
+                candidate = Path(raw).expanduser().resolve()
+                if candidate.is_dir():
+                    if candidate not in folders:
+                        folders.append(candidate)
+                else:
+                    print(style(tr(f"  Ordner nicht gefunden: {candidate}", f"  Folder not found: {candidate}"), RED))
+                    wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
+        elif key == "-":
+            try:
+                raw = input(
+                    style(
+                        tr("\n  ╰─▸ Nummer zum Entfernen (leer = abbrechen): ", "\n  ╰─▸ Number to remove (blank = cancel): "),
+                        CYAN,
+                    )
+                ).strip()
+            except (EOFError, KeyboardInterrupt):
+                return
+            if raw:
+                try:
+                    index = int(raw) - 1
+                except ValueError:
+                    index = -1
+                if 0 <= index < len(folders):
+                    folders.pop(index)
+                else:
+                    print(style(tr("  Bitte eine gültige Nummer eingeben.", "  Enter a valid number."), GOLD))
+                    wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
+
+
 def format_network_target(state: dict) -> str:
     mode = state.get("network_target_mode", "auto")
     value = state.get("network_target_value", "")
@@ -2467,6 +2639,7 @@ def run_live_watch(state: dict, interactive: bool = False) -> str:
 
 def settings_screen(state: dict) -> str:
     """Eigene interaktive Seite für Einstellungen (dauerhaft in SQLite gespeichert)."""
+    state.setdefault("protected_dirs", [])
     while True:
         clear_screen()
         draw_nav_bar("settings")
@@ -2476,6 +2649,7 @@ def settings_screen(state: dict) -> str:
         ignore_label = ", ".join(state["ignore_patterns"]) if state["ignore_patterns"] else tr("keine", "none")
         lang_label = "Deutsch" if _LANG == "de" else "English"
         print(f"  {style('[O]', CYAN)} {tr('Überwachte Ordner', 'Watched folders')} ({len(state['watch_dirs'])})      {style(format_watch_dirs_summary(state['watch_dirs']), BOLD)}")
+        print(f"  {style('[C]', CYAN)} {tr('Geschützte Ordner', 'Protected folders')} ({len(state['protected_dirs'])})")
         print(f"  {style('[P]', CYAN)} {tr('Ping-Sweep umschalten       ', 'Toggle ping sweep           ')}{ping_label}")
         print(f"  {style('[N]', CYAN)} {tr('Netzwerkziel ändern         ', 'Change network target       ')}{style(format_network_target(state), BOLD)}")
         print(f"  {style('[I]', CYAN)} {tr('Live-Intervall ändern       ', 'Change live interval        ')}{style(str(state['interval']) + tr(' Sek.', ' sec'), BOLD)}")
@@ -2487,7 +2661,7 @@ def settings_screen(state: dict) -> str:
         print(f"  {style('[B]', ORANGE)} {tr('Feuer-Banner abspielen      ', 'Replay fire banner          ')}{style(tr('(Start-Animation)', '(Startup animation)'), DIM)}")
         print()
         print_page_footer(
-            f"{style('[O]', CYAN)} {tr('Ordner', 'Dir')} {style('[P]', CYAN)} Ping {style('[N]', CYAN)} {tr('Ziel', 'Target')} {style('[I]', CYAN)} {tr('Int.', 'Int.')} {style('[G]', CYAN)} {tr('Must.', 'Ign.')} {style('[L]', CYAN)} Lim {style('[A]', CYAN)} Alert {style('[T]', CYAN)} DE/EN {style('[X]', GOLD)} Rst {style('[B]', ORANGE)} Fire"
+            f"{style('[O]', CYAN)} {tr('Ordner', 'Dir')} {style('[C]', CYAN)} {tr('Schutz', 'Protect')} {style('[P]', CYAN)} Ping {style('[N]', CYAN)} {tr('Ziel', 'Target')} {style('[I]', CYAN)} {tr('Int.', 'Int.')} {style('[G]', CYAN)} {tr('Must.', 'Ign.')} {style('[L]', CYAN)} Lim {style('[A]', CYAN)} Alert {style('[T]', CYAN)} DE/EN {style('[X]', GOLD)} Rst {style('[B]', ORANGE)} Fire"
         )
 
         key = read_key()
@@ -2495,6 +2669,9 @@ def settings_screen(state: dict) -> str:
             return "menu"
         if key == "o":
             prompt_watch_dirs(state)
+            save_settings(state)
+        elif key == "c":
+            prompt_protected_dirs(state)
             save_settings(state)
         elif key == "p":
             state["ping_subnet"] = not state["ping_subnet"]
@@ -2746,7 +2923,12 @@ def main() -> int:
             parser.error("--security-audit cannot be combined with scan, export, or reset options.")
         if args.lang:
             set_language(args.lang)
-        report = run_security_posture_check(args.protect_dir)
+        saved_protected_dirs, profile_error = load_protected_directories_read_only()
+        protected_dirs = list(dict.fromkeys([*saved_protected_dirs, *(args.protect_dir or [])]))
+        report = run_security_posture_check(protected_dirs)
+        if profile_error:
+            report["checks"].append(profile_error)
+            report["summary"]["unknown"] += 1
         if args.json:
             print(json.dumps(report, indent=2, ensure_ascii=False))
         else:
@@ -2800,6 +2982,15 @@ def main() -> int:
         if resolved not in watch_dirs:
             watch_dirs.append(resolved)
 
+    raw_protected_dirs = saved_settings.get("protected_dirs", [])
+    protected_dirs: list[Path] = []
+    if isinstance(raw_protected_dirs, list):
+        for raw in raw_protected_dirs:
+            if isinstance(raw, str):
+                resolved = Path(raw).expanduser().resolve()
+                if resolved not in protected_dirs:
+                    protected_dirs.append(resolved)
+
     default_ping = bool(saved_settings.get("ping_subnet", False))
     saved_target_mode = saved_settings.get("network_target_mode", "auto")
     saved_target_value = saved_settings.get("network_target_value", "")
@@ -2833,6 +3024,7 @@ def main() -> int:
 
     state = {
         "watch_dirs": watch_dirs,
+        "protected_dirs": protected_dirs,
         "ping_subnet": bool(args.ping_subnet or cli_network_target) or default_ping,
         "network_target_mode": network_target_mode,
         "network_target_value": network_target_value,
