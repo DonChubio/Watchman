@@ -581,6 +581,8 @@ def save_settings(state: dict) -> None:
         "lang": _LANG,
         "watch_dirs": [str(p) for p in state.get("watch_dirs", [])],
         "ping_subnet": bool(state.get("ping_subnet", False)),
+        "network_target_mode": str(state.get("network_target_mode", "auto")),
+        "network_target_value": str(state.get("network_target_value", "")),
         "interval": int(state.get("interval", 30)),
         "ignore_patterns": list(state.get("ignore_patterns", [])),
         "max_files": int(state.get("max_files", MAX_FILES)),
@@ -910,7 +912,10 @@ def detect_named_interface(interface_name: str) -> ipaddress.IPv4Interface | Non
             if isinstance(addresses, dict):
                 addresses = [addresses]
             for address in addresses:
-                if address.get("InterfaceAlias") != interface_name:
+                if not isinstance(address, dict):
+                    continue
+                alias = address.get("InterfaceAlias")
+                if not isinstance(alias, str) or alias.casefold() != interface_name.casefold():
                     continue
                 cidr = f"{address['IPAddress']}/{address['PrefixLength']}"
                 interface = _parse_ipv4_interface(cidr)
@@ -919,6 +924,54 @@ def detect_named_interface(interface_name: str) -> ipaddress.IPv4Interface | Non
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         return None
     return None
+
+
+def normalize_network_target(mode: object, value: object) -> tuple[str, str]:
+    if mode == "auto":
+        return "auto", ""
+    if mode == "interface" and isinstance(value, str) and value.strip():
+        return "interface", value.strip()
+    if mode == "subnet" and isinstance(value, str):
+        interface = _parse_ipv4_interface(value)
+        if interface:
+            return "subnet", str(interface)
+    return "auto", ""
+
+
+def resolve_network_target(mode: str, value: str) -> tuple[ipaddress.IPv4Interface | None, str]:
+    if mode == "subnet":
+        interface = _parse_ipv4_interface(value)
+        if interface:
+            return interface, "auto"
+        print(
+            style(
+                tr("  Gespeichertes CIDR ist ungültig; verwende die automatische Erkennung.",
+                   "  Saved CIDR is invalid; falling back to automatic detection."),
+                GOLD,
+            )
+        )
+    elif mode == "interface":
+        interface = detect_named_interface(value)
+        if interface:
+            return interface, value
+        print(
+            style(
+                tr(
+                    f"  Schnittstelle {value!r} nicht verfügbar; verwende die automatische Erkennung.",
+                    f"  Interface {value!r} is unavailable; falling back to automatic detection.",
+                ),
+                GOLD,
+            )
+        )
+    elif mode != "auto":
+        print(
+            style(
+                tr("  Netzwerkauswahl ungültig; verwende die automatische Erkennung.",
+                   "  Network target is invalid; falling back to automatic detection."),
+                GOLD,
+            )
+        )
+    return detect_local_interface(), "auto"
 
 
 def ping_host(ip: str) -> None:
@@ -988,6 +1041,8 @@ def run_network_check(
     ping_subnet: bool,
     reset: bool = False,
     network_interface: ipaddress.IPv4Interface | None = None,
+    network_target_mode: str = "auto",
+    network_target_value: str = "",
 ) -> tuple[int, int]:
     """Führt den Heimnetz-Check aus. Rückgabe: (aktive Geräte, neue Geräte)."""
     print(style(tr("╭─ HEIMNETZ-CHECK ─────────────────────────────────────", "╭─ NETWORK CHECK ──────────────────────────────────────"), CYAN))
@@ -995,8 +1050,25 @@ def run_network_check(
     print(style("╰──────────────────────────────────────────────────────", CYAN))
 
     if ping_subnet:
-        local_interface = network_interface or detect_local_interface()
+        if network_interface:
+            local_interface, target_label = network_interface, "auto"
+        else:
+            local_interface, target_label = resolve_network_target(network_target_mode, network_target_value)
         if local_interface:
+            interface_note = (
+                tr(f" über {target_label}", f" via {target_label}")
+                if target_label != "auto"
+                else ""
+            )
+            print(
+                style(
+                    tr(
+                        f"  Scan-Ziel: {local_interface.network}{interface_note}",
+                        f"  Scan target: {local_interface.network}{interface_note}",
+                    ),
+                    DIM,
+                )
+            )
             ping_local_subnet(local_interface)
         else:
             print(
@@ -1558,6 +1630,88 @@ def prompt_watch_dirs(state: dict) -> None:
                     wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
 
 
+def format_network_target(state: dict) -> str:
+    mode = state.get("network_target_mode", "auto")
+    value = state.get("network_target_value", "")
+    if mode == "interface":
+        return tr(f"Interface: {value}", f"Interface: {value}")
+    if mode == "subnet":
+        return tr(f"CIDR: {value}", f"CIDR: {value}")
+    return tr("Automatisch (Standardroute)", "Automatic (default route)")
+
+
+def prompt_network_target(state: dict) -> None:
+    print(style(f"\n  {tr('Aktuelle Auswahl', 'Current target')}: {format_network_target(state)}", DIM))
+    try:
+        choice = input(
+            style(
+                tr(
+                    "  ╰─▸ Ziel: [1] Automatisch, [2] Interface, [3] IPv4-CIDR (leer = abbrechen): ",
+                    "  ╰─▸ Target: [1] Automatic, [2] Interface, [3] IPv4 CIDR (blank = cancel): ",
+                ),
+                CYAN,
+            )
+        ).strip()
+    except (EOFError, KeyboardInterrupt):
+        return
+
+    if choice == "1":
+        state["network_target_mode"] = "auto"
+        state["network_target_value"] = ""
+        return
+    if choice == "2":
+        try:
+            interface_name = input(
+                style(
+                    tr("  ╰─▸ Interface-Name (leer = abbrechen): ", "  ╰─▸ Interface name (blank = cancel): "),
+                    CYAN,
+                )
+            ).strip()
+        except (EOFError, KeyboardInterrupt):
+            return
+        if not interface_name:
+            return
+        if not detect_named_interface(interface_name):
+            print(
+                style(
+                    tr(
+                        f"  Keine nutzbare IPv4-Adresse auf {interface_name!r} gefunden.",
+                        f"  No usable IPv4 address found on {interface_name!r}.",
+                    ),
+                    GOLD,
+                )
+            )
+            wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
+            return
+        state["network_target_mode"] = "interface"
+        state["network_target_value"] = interface_name
+        state["ping_subnet"] = True
+        return
+    if choice == "3":
+        try:
+            raw_subnet = input(
+                style(
+                    tr("  ╰─▸ IPv4-CIDR (z. B. 192.168.1.0/24): ", "  ╰─▸ IPv4 CIDR (e.g. 192.168.1.0/24): "),
+                    CYAN,
+                )
+            ).strip()
+        except (EOFError, KeyboardInterrupt):
+            return
+        interface = _parse_ipv4_interface(raw_subnet)
+        if not interface:
+            print(style(tr("  Bitte ein gültiges IPv4-CIDR eingeben.", "  Enter a valid IPv4 CIDR."), GOLD))
+            wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
+            return
+        state["network_target_mode"] = "subnet"
+        state["network_target_value"] = str(interface)
+        state["ping_subnet"] = True
+        return
+
+    if choice:
+        print(style(tr("  Bitte 1, 2 oder 3 wählen.", "  Choose 1, 2, or 3."), GOLD))
+        wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
+
+
 def prompt_interval(state: dict) -> None:
     try:
         raw = input(style(tr("\n  ╰─▸ Intervall in Sekunden (min. 5): ", "\n  ╰─▸ Interval in seconds (min. 5): "), CYAN)).strip()
@@ -1723,7 +1877,8 @@ def network_screen(state: dict) -> str:
         run_network_check(
             ping_subnet=state["ping_subnet"],
             reset=reset_next,
-            network_interface=state["network_interface"],
+            network_target_mode=state["network_target_mode"],
+            network_target_value=state["network_target_value"],
         )
         reset_next = False
 
@@ -1802,7 +1957,8 @@ def full_check_screen(state: dict) -> str:
         draw_header(tr("KOMPLETT-CHECK", "FULL CHECK"), f"{datetime.now().strftime(date_fmt)} · {ping_status}")
         run_network_check(
             ping_subnet=state["ping_subnet"],
-            network_interface=state["network_interface"],
+            network_target_mode=state["network_target_mode"],
+            network_target_value=state["network_target_value"],
         )
         run_file_checks(
             state["watch_dirs"],
@@ -1848,7 +2004,8 @@ def run_live_watch(state: dict, interactive: bool = False) -> str:
             draw_header(tr("LIVE-ÜBERWACHUNG", "LIVE WATCH"), f"{tr('Runde', 'Round')} {round_num} · {now} · {tr('alle', 'every')} {interval}s")
             run_network_check(
                 ping_subnet=state["ping_subnet"],
-                network_interface=state["network_interface"],
+                network_target_mode=state["network_target_mode"],
+                network_target_value=state["network_target_value"],
             )
             run_file_checks(
                 state["watch_dirs"],
@@ -1904,6 +2061,7 @@ def settings_screen(state: dict) -> str:
         lang_label = "Deutsch" if _LANG == "de" else "English"
         print(f"  {style('[O]', CYAN)} {tr('Überwachte Ordner', 'Watched folders')} ({len(state['watch_dirs'])})      {style(format_watch_dirs_summary(state['watch_dirs']), BOLD)}")
         print(f"  {style('[P]', CYAN)} {tr('Ping-Sweep umschalten       ', 'Toggle ping sweep           ')}{ping_label}")
+        print(f"  {style('[N]', CYAN)} {tr('Netzwerkziel ändern         ', 'Change network target       ')}{style(format_network_target(state), BOLD)}")
         print(f"  {style('[I]', CYAN)} {tr('Live-Intervall ändern       ', 'Change live interval        ')}{style(str(state['interval']) + tr(' Sek.', ' sec'), BOLD)}")
         print(f"  {style('[G]', CYAN)} {tr('Ignorier-Muster ändern      ', 'Change ignore patterns      ')}{style(ignore_label, BOLD)}")
         print(f"  {style('[L]', CYAN)} {tr('Datei-Limit ändern          ', 'Change file limit           ')}{style(str(state['max_files']) + tr(' Dateien', ' files'), BOLD)}")
@@ -1913,7 +2071,7 @@ def settings_screen(state: dict) -> str:
         print(f"  {style('[B]', ORANGE)} {tr('Feuer-Banner abspielen      ', 'Replay fire banner          ')}{style(tr('(Start-Animation)', '(Startup animation)'), DIM)}")
         print()
         print_page_footer(
-            f"{style('[O]', CYAN)} {tr('Ordner', 'Dir')} {style('[P]', CYAN)} Ping {style('[I]', CYAN)} {tr('Int.', 'Int.')} {style('[G]', CYAN)} {tr('Must.', 'Ign.')} {style('[L]', CYAN)} Lim {style('[A]', CYAN)} Alert {style('[T]', CYAN)} DE/EN {style('[X]', GOLD)} Rst {style('[B]', ORANGE)} Fire"
+            f"{style('[O]', CYAN)} {tr('Ordner', 'Dir')} {style('[P]', CYAN)} Ping {style('[N]', CYAN)} {tr('Ziel', 'Target')} {style('[I]', CYAN)} {tr('Int.', 'Int.')} {style('[G]', CYAN)} {tr('Must.', 'Ign.')} {style('[L]', CYAN)} Lim {style('[A]', CYAN)} Alert {style('[T]', CYAN)} DE/EN {style('[X]', GOLD)} Rst {style('[B]', ORANGE)} Fire"
         )
 
         key = read_key()
@@ -1924,6 +2082,9 @@ def settings_screen(state: dict) -> str:
             save_settings(state)
         elif key == "p":
             state["ping_subnet"] = not state["ping_subnet"]
+            save_settings(state)
+        elif key == "n":
+            prompt_network_target(state)
             save_settings(state)
         elif key == "i":
             prompt_interval(state)
@@ -1948,7 +2109,8 @@ def settings_screen(state: dict) -> str:
             run_network_check(
                 ping_subnet=state["ping_subnet"],
                 reset=True,
-                network_interface=state["network_interface"],
+                network_target_mode=state["network_target_mode"],
+                network_target_value=state["network_target_value"],
             )
             run_file_checks(
                 state["watch_dirs"],
@@ -2150,14 +2312,15 @@ def main() -> int:
     if args.redact and not args.export_logs:
         parser.error("--redact requires --export-logs.")
 
-    network_interface = None
+    cli_network_interface = None
+    cli_network_target = args.interface is not None or args.subnet is not None
     if args.subnet is not None:
-        network_interface = _parse_ipv4_interface(args.subnet)
-        if network_interface is None:
+        cli_network_interface = _parse_ipv4_interface(args.subnet)
+        if cli_network_interface is None:
             parser.error("--subnet must be a valid, usable IPv4 CIDR.")
     elif args.interface is not None:
-        network_interface = detect_named_interface(args.interface)
-        if network_interface is None:
+        cli_network_interface = detect_named_interface(args.interface)
+        if cli_network_interface is None:
             parser.error(f"Could not find a usable IPv4 address for interface {args.interface!r}.")
 
     saved_settings = load_settings()
@@ -2191,6 +2354,27 @@ def main() -> int:
             watch_dirs.append(resolved)
 
     default_ping = bool(saved_settings.get("ping_subnet", False))
+    saved_target_mode = saved_settings.get("network_target_mode", "auto")
+    saved_target_value = saved_settings.get("network_target_value", "")
+    network_target_mode, network_target_value = normalize_network_target(saved_target_mode, saved_target_value)
+    if not cli_network_target and saved_target_mode != network_target_mode and saved_target_mode != "auto":
+        print(
+            style(
+                tr(
+                    "Gespeichertes Netzwerkziel ist ungültig; automatische Erkennung wird verwendet.",
+                    "Saved network target is invalid; automatic detection will be used.",
+                ),
+                GOLD,
+            ),
+            file=sys.stderr,
+        )
+    if args.subnet is not None:
+        network_target_mode = "subnet"
+        network_target_value = str(cli_network_interface)
+    elif args.interface is not None:
+        network_target_mode = "interface"
+        network_target_value = args.interface
+
     default_interval = int(saved_settings.get("interval", 30)) if isinstance(saved_settings.get("interval"), int) else 30
     default_ignore = (
         [str(p) for p in saved_settings["ignore_patterns"]]
@@ -2202,8 +2386,9 @@ def main() -> int:
 
     state = {
         "watch_dirs": watch_dirs,
-        "ping_subnet": bool(args.ping_subnet or network_interface) or default_ping,
-        "network_interface": network_interface,
+        "ping_subnet": bool(args.ping_subnet or cli_network_target) or default_ping,
+        "network_target_mode": network_target_mode,
+        "network_target_value": network_target_value,
         "interval": max(5, args.watch) if args.watch else max(5, default_interval),
         "ignore_patterns": parse_ignore_patterns(args.ignore) if args.ignore else default_ignore,
         "max_files": max(10, args.max_files) if args.max_files != MAX_FILES else max(10, default_max_files),
@@ -2218,7 +2403,7 @@ def main() -> int:
         or args.reset_baseline
         or args.watch is not None
         or args.json
-        or network_interface is not None
+        or cli_network_target
     )
     if not direct_mode and sys.stdin.isatty() and sys.stdout.isatty():
         return interactive_menu(state, choose_language=(args.lang is None))
@@ -2227,8 +2412,8 @@ def main() -> int:
         run_live_watch(state)
         return 0
 
-    run_net = args.network or network_interface is not None or not args.files
-    run_fil = args.files or not args.network and network_interface is None
+    run_net = args.network or cli_network_target or not args.files
+    run_fil = args.files or not args.network and not cli_network_target
 
     if args.json:
         buf = io.StringIO()
@@ -2239,7 +2424,8 @@ def main() -> int:
                 active, new_cnt = run_network_check(
                     ping_subnet=state["ping_subnet"],
                     reset=args.reset_baseline,
-                    network_interface=state["network_interface"],
+                    network_target_mode=state["network_target_mode"],
+                    network_target_value=state["network_target_value"],
                 )
                 net_result = {"active_devices": active, "new_devices": new_cnt}
             if run_fil:
@@ -2275,7 +2461,8 @@ def main() -> int:
         run_network_check(
             ping_subnet=state["ping_subnet"],
             reset=args.reset_baseline,
-            network_interface=state["network_interface"],
+            network_target_mode=state["network_target_mode"],
+            network_target_value=state["network_target_value"],
         )
     if run_fil:
         run_file_checks(

@@ -137,7 +137,7 @@ class WatchmanTestCase(unittest.TestCase):
             mock.patch.object(watchman.sys, "platform", "win32"),
             mock.patch.object(watchman.subprocess, "run", return_value=result),
         ):
-            interface = watchman.detect_named_interface("Wi-Fi")
+            interface = watchman.detect_named_interface("wi-fi")
         self.assertEqual(interface, ipaddress.IPv4Interface("192.168.5.12/24"))
 
     def test_parse_subnet_override_requires_usable_ipv4_cidr(self) -> None:
@@ -147,6 +147,38 @@ class WatchmanTestCase(unittest.TestCase):
         )
         self.assertIsNone(watchman._parse_ipv4_interface("2001:db8::1/64"))
         self.assertIsNone(watchman._parse_ipv4_interface("not-a-subnet"))
+
+    def test_normalize_network_target(self) -> None:
+        self.assertEqual(watchman.normalize_network_target("auto", "ignored"), ("auto", ""))
+        self.assertEqual(
+            watchman.normalize_network_target("subnet", "192.168.5.0/24"),
+            ("subnet", "192.168.5.0/24"),
+        )
+        self.assertEqual(watchman.normalize_network_target("subnet", "invalid"), ("auto", ""))
+        self.assertEqual(watchman.normalize_network_target("other", "value"), ("auto", ""))
+
+    def test_unavailable_saved_interface_falls_back_to_default_route(self) -> None:
+        fallback = ipaddress.IPv4Interface("10.0.0.4/24")
+        with (
+            mock.patch.object(watchman, "detect_named_interface", return_value=None),
+            mock.patch.object(watchman, "detect_local_interface", return_value=fallback),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            interface, target = watchman.resolve_network_target("interface", "wlan0")
+        self.assertEqual((interface, target), (fallback, "auto"))
+        self.assertIn("wlan0", output.getvalue())
+        self.assertIn("automatische Erkennung", output.getvalue())
+
+    def test_prompt_network_target_sets_and_enables_manual_subnet(self) -> None:
+        state = {"ping_subnet": False, "network_target_mode": "auto", "network_target_value": ""}
+        with (
+            mock.patch("builtins.input", side_effect=["3", "192.168.5.0/24"]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            watchman.prompt_network_target(state)
+        self.assertEqual(state["network_target_mode"], "subnet")
+        self.assertEqual(state["network_target_value"], "192.168.5.0/24")
+        self.assertTrue(state["ping_subnet"])
 
     def test_network_check_uses_detected_subnet_for_opt_in_sweep(self) -> None:
         interface = ipaddress.IPv4Interface("192.168.10.4/23")
@@ -175,6 +207,11 @@ class WatchmanTestCase(unittest.TestCase):
         interface = ipaddress.IPv4Interface("192.168.5.0/24")
         with (
             mock.patch.object(watchman.sys, "argv", ["watchman.py", "--subnet", "192.168.5.0/24"]),
+            mock.patch.object(
+                watchman,
+                "load_settings",
+                return_value={"network_target_mode": "interface", "network_target_value": "eth0"},
+            ),
             mock.patch.object(watchman, "run_network_check", return_value=(0, 0)) as network_check,
             mock.patch.object(watchman, "run_file_checks") as file_check,
             contextlib.redirect_stdout(io.StringIO()),
@@ -184,7 +221,34 @@ class WatchmanTestCase(unittest.TestCase):
         network_check.assert_called_once_with(
             ping_subnet=True,
             reset=False,
-            network_interface=interface,
+            network_target_mode="subnet",
+            network_target_value=str(interface),
+        )
+        file_check.assert_not_called()
+
+    def test_network_cli_uses_saved_target_without_override(self) -> None:
+        with (
+            mock.patch.object(watchman.sys, "argv", ["watchman.py", "--network", "--ping-subnet"]),
+            mock.patch.object(
+                watchman,
+                "load_settings",
+                return_value={
+                    "ping_subnet": True,
+                    "network_target_mode": "subnet",
+                    "network_target_value": "10.8.0.0/24",
+                },
+            ),
+            mock.patch.object(watchman, "run_network_check", return_value=(0, 0)) as network_check,
+            mock.patch.object(watchman, "run_file_checks") as file_check,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            result = watchman.main()
+        self.assertEqual(result, 0)
+        network_check.assert_called_once_with(
+            ping_subnet=True,
+            reset=False,
+            network_target_mode="subnet",
+            network_target_value="10.8.0.0/24",
         )
         file_check.assert_not_called()
 
@@ -331,6 +395,8 @@ class WatchmanTestCase(unittest.TestCase):
         state = {
             "watch_dirs": [self.tmp],
             "ping_subnet": True,
+            "network_target_mode": "subnet",
+            "network_target_value": "192.168.10.0/24",
             "interval": 45,
             "ignore_patterns": ["*.log", "*.tmp"],
             "max_files": 250,
@@ -341,6 +407,8 @@ class WatchmanTestCase(unittest.TestCase):
         self.assertEqual(loaded["lang"], "en")
         self.assertEqual(loaded["watch_dirs"], [str(self.tmp)])
         self.assertTrue(loaded["ping_subnet"])
+        self.assertEqual(loaded["network_target_mode"], "subnet")
+        self.assertEqual(loaded["network_target_value"], "192.168.10.0/24")
         self.assertEqual(loaded["interval"], 45)
         self.assertEqual(loaded["ignore_patterns"], ["*.log", "*.tmp"])
         self.assertEqual(loaded["max_files"], 250)
