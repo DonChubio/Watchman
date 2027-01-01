@@ -33,6 +33,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 try:
     import termios
@@ -62,6 +63,18 @@ MAX_FILES = 500
 MAX_EVENTS = 500
 MAX_NETWORK_SCANS = 5_000
 MAX_PING_SWEEP_HOSTS = 254
+
+
+class NetworkCheckResult(NamedTuple):
+    active_devices: int
+    new_devices: int
+    arp_status: str
+    sweep_status: str
+
+    @property
+    def failed(self) -> bool:
+        return self.arp_status in {"failed", "unsupported"} or self.sweep_status == "failed"
+
 
 # Merkt sich, welche DB-Datei bereits initialisiert wurde
 _INITIALIZED_DBS: set[Path] = set()
@@ -708,6 +721,7 @@ def load_network_scan_events(search: str = "") -> list[dict[str, str]]:
     arp_status_labels = {
         "success": tr("erfolgreich", "successful"),
         "failed": tr("fehlgeschlagen", "failed"),
+        "unsupported": tr("Format nicht erkannt", "unsupported format"),
         "unknown": tr("unbekannt", "unknown"),
     }
     items = []
@@ -1121,22 +1135,39 @@ def ping_local_subnet(local_interface: ipaddress.IPv4Interface) -> bool:
     return True
 
 
+_ARP_MACOS_LINUX_PATTERN = re.compile(
+    r"(?P<host>[^\s(]+)?\s*\((?P<ip>\d+\.\d+\.\d+\.\d+)\)\s+at\s+"
+    r"(?P<mac>(?:[0-9a-fA-F]{1,2}:){5}[0-9a-fA-F]{1,2})"
+)
+_ARP_WINDOWS_PATTERN = re.compile(
+    r"(?P<ip>\d{1,3}(?:\.\d{1,3}){3})\s+"
+    r"(?P<mac>(?:[0-9a-fA-F]{2}-){5}[0-9a-fA-F]{2})\s+(?:dynamic|static)\b",
+    re.IGNORECASE,
+)
+_ARP_MACOS_LINUX_ENTRY_PATTERN = re.compile(
+    r"\(\d{1,3}(?:\.\d{1,3}){3}\)\s+at\s+(?:"
+    r"(?:[0-9a-fA-F]{1,2}:){5}[0-9a-fA-F]{1,2}|\(incomplete\)|incomplete\b)"
+)
+
+
 def parse_arp_output(output: str) -> dict[str, dict[str, str]]:
     devices: dict[str, dict[str, str]] = {}
-    pattern = re.compile(
-        r"(?P<host>[^\s(]+)?\s*\((?P<ip>\d+\.\d+\.\d+\.\d+)\)\s+at\s+(?P<mac>(?:[0-9a-fA-F]{1,2}:){5}[0-9a-fA-F]{1,2})"
-    )
     for line in output.splitlines():
-        match = pattern.search(line)
+        match = _ARP_MACOS_LINUX_PATTERN.search(line)
+        windows_format = False
+        if not match:
+            match = _ARP_WINDOWS_PATTERN.search(line)
+            windows_format = match is not None
         if not match:
             continue
         ip = match.group("ip")
-        mac = ":".join(part.zfill(2) for part in match.group("mac").lower().split(":"))
+        separator = "-" if windows_format else ":"
+        mac = ":".join(part.zfill(2) for part in match.group("mac").lower().split(separator))
         if mac in ("ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00"):
             continue
         if ip.startswith("224.") or ip.startswith("239.") or ip.endswith(".255"):
             continue
-        raw_host = (match.group("host") or "").strip()
+        raw_host = (match.groupdict().get("host") or "").strip()
         hostname = "" if raw_host in ("", "?") else raw_host
         devices[mac] = {"ip": ip, "hostname": hostname}
     return devices
@@ -1149,7 +1180,7 @@ def read_arp_table() -> tuple[dict[str, dict[str, str]], str]:
         print(style(tr(f"  Hinweis: `arp -a` konnte nicht ausgeführt werden ({error}).", f"  Note: Could not run `arp -a` ({error})."), GOLD))
         return {}, "failed"
     if result.returncode != 0:
-        detail = result.stderr.strip() or tr(
+        detail = (result.stderr or "").strip() or tr(
             f"Exit-Code {result.returncode}",
             f"exit status {result.returncode}",
         )
@@ -1160,7 +1191,29 @@ def read_arp_table() -> tuple[dict[str, dict[str, str]], str]:
             )
         )
         return {}, "failed"
-    return parse_arp_output(result.stdout), "success"
+    output = result.stdout or ""
+    devices = parse_arp_output(output)
+    if output.strip() and not (
+        devices
+        or _ARP_MACOS_LINUX_ENTRY_PATTERN.search(output)
+        or _ARP_WINDOWS_PATTERN.search(output)
+        or (
+            "internet address" in output.casefold()
+            and "physical address" in output.casefold()
+        )
+        or "no arp entries" in output.casefold()
+    ):
+        print(
+            style(
+                tr(
+                    "  Hinweis: Das Ausgabeformat von `arp -a` wird nicht erkannt.",
+                    "  Note: The output format from `arp -a` is not recognized.",
+                ),
+                GOLD,
+            )
+        )
+        return {}, "unsupported"
+    return devices, "success"
 
 
 def run_network_check(
@@ -1169,8 +1222,8 @@ def run_network_check(
     network_interface: ipaddress.IPv4Interface | None = None,
     network_target_mode: str = "auto",
     network_target_value: str = "",
-) -> tuple[int, int]:
-    """Führt den Heimnetz-Check aus. Rückgabe: (aktive Geräte, neue Geräte)."""
+) -> NetworkCheckResult:
+    """Führt den Heimnetz-Check aus und liefert Geräte- und Scan-Status."""
     print(style(tr("╭─ HEIMNETZ-CHECK ─────────────────────────────────────", "╭─ NETWORK CHECK ──────────────────────────────────────"), CYAN))
     print(f"{style('│', CYAN)} {style(tr('Prüft bekannte & neue Geräte über die ARP-Tabelle.', 'Checks known & new devices via the ARP table.'), DIM)}")
     print(style("╰──────────────────────────────────────────────────────", CYAN))
@@ -1236,7 +1289,7 @@ def run_network_check(
         if arp_status == "success":
             print(f"  {style('•', GOLD)} {tr('Keine Geräte in der ARP-Tabelle gefunden.', 'No devices found in the ARP table.')}\n")
         record_network_scan(scan_target, selection, sweep_status, arp_status, 0, 0)
-        return (0, 0)
+        return NetworkCheckResult(0, 0, arp_status, sweep_status)
 
     known: dict[str, dict[str, str]] = {} if reset else load_devices()
     first_run = not known
@@ -1296,14 +1349,14 @@ def run_network_check(
         save_devices(merged)
         print(style(f"  {tr('Gespeichert in', 'Saved to')}: {DB_FILE.name}\n", DIM))
         record_network_scan(scan_target, selection, sweep_status, arp_status, len(current), 0)
-        return (len(current), 0)
+        return NetworkCheckResult(len(current), 0, arp_status, sweep_status)
 
     if new_macs:
         print(style(tr(f"  Hinweis: Neue Geräte bleiben markiert bis [X] Basis neu setzen ({DB_FILE.name}).", f"  Note: New devices stay flagged until [X] Reset baseline ({DB_FILE.name}).") + "\n", DIM))
     else:
         print(style(f"  {tr('Vergleichsstand', 'Baseline')}: {DB_FILE.name}\n", DIM))
     record_network_scan(scan_target, selection, sweep_status, arp_status, len(current), len(new_macs))
-    return (len(current), len(new_macs))
+    return NetworkCheckResult(len(current), len(new_macs), arp_status, sweep_status)
 
 
 # ---------------------------------------------------------------------------
@@ -2574,15 +2627,22 @@ def main() -> int:
         buf = io.StringIO()
         net_result = None
         file_result = None
+        network_failed = False
         with contextlib.redirect_stdout(buf):
             if run_net:
-                active, new_cnt = run_network_check(
+                result = run_network_check(
                     ping_subnet=state["ping_subnet"],
                     reset=args.reset_baseline,
                     network_target_mode=state["network_target_mode"],
                     network_target_value=state["network_target_value"],
                 )
-                net_result = {"active_devices": active, "new_devices": new_cnt}
+                net_result = {
+                    "active_devices": result.active_devices,
+                    "new_devices": result.new_devices,
+                    "arp_status": result.arp_status,
+                    "sweep_status": result.sweep_status,
+                }
+                network_failed = result.failed
             if run_fil:
                 checked, changes, incomplete = run_file_checks(
                     state["watch_dirs"],
@@ -2608,17 +2668,19 @@ def main() -> int:
                 ensure_ascii=False,
             )
         )
-        return 0
+        return 1 if network_failed else 0
 
     print()
     draw_header("SCAN", datetime.now().strftime("%d.%m.%Y %H:%M:%S"))
+    network_failed = False
     if run_net:
-        run_network_check(
+        result = run_network_check(
             ping_subnet=state["ping_subnet"],
             reset=args.reset_baseline,
             network_target_mode=state["network_target_mode"],
             network_target_value=state["network_target_value"],
         )
+        network_failed = result.failed
     if run_fil:
         run_file_checks(
             state["watch_dirs"],
@@ -2626,7 +2688,7 @@ def main() -> int:
             max_files=state["max_files"],
             ignore_patterns=state["ignore_patterns"],
         )
-    return 0
+    return 1 if network_failed else 0
 
 
 if __name__ == "__main__":
