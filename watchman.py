@@ -60,6 +60,7 @@ IGNORE_FILES = {
 }
 MAX_FILES = 500
 MAX_EVENTS = 500
+MAX_NETWORK_SCANS = 5_000
 MAX_PING_SWEEP_HOSTS = 254
 
 # Merkt sich, welche DB-Datei bereits initialisiert wurde
@@ -383,6 +384,16 @@ def _open_db() -> sqlite3.Connection:
                     message TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_events_kind_level ON events (kind, level, id);
+                CREATE TABLE IF NOT EXISTS network_scans (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    selection TEXT NOT NULL,
+                    sweep_status TEXT NOT NULL,
+                    active_devices INTEGER NOT NULL,
+                    new_devices INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_network_scans_id ON network_scans (id);
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -600,6 +611,13 @@ def count_events() -> int:
         return int(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
 
 
+def count_history_entries() -> int:
+    with _db_session() as conn:
+        events = int(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+        scans = int(conn.execute("SELECT COUNT(*) FROM network_scans").fetchone()[0])
+    return events + scans
+
+
 def load_events(
     limit: int | None = None,
     kind: str | None = None,
@@ -642,6 +660,84 @@ def load_events(
     ]
 
 
+def record_network_scan(
+    target: str,
+    selection: str,
+    sweep_status: str,
+    active_devices: int,
+    new_devices: int,
+) -> None:
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with _db_session() as conn:
+        conn.execute(
+            """
+            INSERT INTO network_scans
+                (timestamp, target, selection, sweep_status, active_devices, new_devices)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (timestamp, target, selection, sweep_status, active_devices, new_devices),
+        )
+        conn.execute(
+            "DELETE FROM network_scans WHERE id NOT IN (SELECT id FROM network_scans ORDER BY id DESC LIMIT ?)",
+            (MAX_NETWORK_SCANS,),
+        )
+
+
+def load_network_scan_events(search: str = "") -> list[dict[str, str]]:
+    with _db_session() as conn:
+        rows = conn.execute(
+            "SELECT timestamp, target, selection, sweep_status, active_devices, new_devices "
+            "FROM network_scans ORDER BY id ASC"
+        ).fetchall()
+    status_labels = {
+        "disabled": tr("aus", "off"),
+        "completed": tr("abgeschlossen", "completed"),
+        "skipped": tr("übersprungen", "skipped"),
+        "unavailable": tr("nicht ermittelt", "unavailable"),
+        "failed": tr("fehlgeschlagen", "failed"),
+    }
+    items = []
+    for row in rows:
+        target = row["target"] or tr("unbekannt", "unknown")
+        if row["selection"].startswith("interface:"):
+            selected_by = tr(f"Interface {row['selection'][10:]}", f"interface {row['selection'][10:]}")
+        elif row["selection"] == "subnet":
+            selected_by = tr("manuelles CIDR", "manual CIDR")
+        else:
+            selected_by = tr("automatisch", "automatic")
+        message = tr(
+            f"Scan: {target} ({selected_by}) · Ping-Sweep {status_labels.get(row['sweep_status'], row['sweep_status'])} "
+            f"· Geräte {row['active_devices']} · neu {row['new_devices']}",
+            f"Scan: {target} ({selected_by}) · ping sweep {status_labels.get(row['sweep_status'], row['sweep_status'])} "
+            f"· devices {row['active_devices']} · new {row['new_devices']}",
+        )
+        items.append(
+            {
+                "timestamp": row["timestamp"],
+                "kind": "network",
+                "level": "info",
+                "message": message,
+            }
+        )
+    query = search.strip().casefold()
+    return [item for item in items if not query or query in item["message"].casefold()]
+
+
+def load_history_events(
+    limit: int | None = None,
+    kind: str | None = None,
+    alerts_only: bool = False,
+    search: str = "",
+) -> list[dict[str, str]]:
+    events = load_events(kind=kind, alerts_only=alerts_only, search=search)
+    if not alerts_only and kind in (None, "network"):
+        events.extend(load_network_scan_events(search))
+    events.sort(key=lambda item: item["timestamp"])
+    if limit is not None:
+        return events[-max(0, limit):] if limit > 0 else []
+    return events
+
+
 def record_event(kind: str, level: str, message: str, event_key: str | None = None) -> None:
     """Protokolliert ein Ereignis atomar in SQLite und benachrichtigt bei neuen Alarmen."""
     if event_key is not None and event_key in _ACTIVE_EVENT_KEYS:
@@ -674,6 +770,7 @@ def clear_event_keys(prefix: str) -> None:
 def clear_events_file() -> None:
     with _db_session() as conn:
         conn.execute("DELETE FROM events")
+        conn.execute("DELETE FROM network_scans")
     _ACTIVE_EVENT_KEYS.clear()
 
 
@@ -942,7 +1039,7 @@ def resolve_network_target(mode: str, value: str) -> tuple[ipaddress.IPv4Interfa
     if mode == "subnet":
         interface = _parse_ipv4_interface(value)
         if interface:
-            return interface, "auto"
+            return interface, "subnet"
         print(
             style(
                 tr("  Gespeichertes CIDR ist ungültig; verwende die automatische Erkennung.",
@@ -984,7 +1081,7 @@ def ping_host(ip: str) -> None:
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
-def ping_local_subnet(local_interface: ipaddress.IPv4Interface) -> None:
+def ping_local_subnet(local_interface: ipaddress.IPv4Interface) -> bool:
     network = local_interface.network
     hosts: list[str] = []
     for host in network.hosts():
@@ -1000,11 +1097,12 @@ def ping_local_subnet(local_interface: ipaddress.IPv4Interface) -> None:
                     GOLD,
                 )
             )
-            return
+            return False
         hosts.append(str(host))
     print(f"  {style('●', CYAN)} {tr('Aktualisiere Heimnetz-Liste', 'Refreshing local network list')} ({network})...")
     with concurrent.futures.ThreadPoolExecutor(max_workers=40) as executor:
         list(executor.map(ping_host, hosts))
+    return True
 
 
 def parse_arp_output(output: str) -> dict[str, dict[str, str]]:
@@ -1049,15 +1147,29 @@ def run_network_check(
     print(f"{style('│', CYAN)} {style(tr('Prüft bekannte & neue Geräte über die ARP-Tabelle.', 'Checks known & new devices via the ARP table.'), DIM)}")
     print(style("╰──────────────────────────────────────────────────────", CYAN))
 
+    scan_target = ""
+    selection = (
+        f"interface:{network_target_value}"
+        if network_target_mode == "interface"
+        else "subnet" if network_target_mode == "subnet" else "auto"
+    )
+    sweep_status = "disabled"
     if ping_subnet:
         if network_interface:
             local_interface, target_label = network_interface, "auto"
         else:
             local_interface, target_label = resolve_network_target(network_target_mode, network_target_value)
         if local_interface:
+            scan_target = str(local_interface.network)
+            if target_label == "auto" and network_target_mode != "auto":
+                selection = "auto"
+            elif target_label == "subnet":
+                selection = "subnet"
+            elif target_label != "auto":
+                selection = f"interface:{target_label}"
             interface_note = (
                 tr(f" über {target_label}", f" via {target_label}")
-                if target_label != "auto"
+                if target_label not in ("auto", "subnet")
                 else ""
             )
             print(
@@ -1069,8 +1181,18 @@ def run_network_check(
                     DIM,
                 )
             )
-            ping_local_subnet(local_interface)
+            try:
+                sweep_status = "completed" if ping_local_subnet(local_interface) else "skipped"
+            except (OSError, subprocess.SubprocessError) as error:
+                sweep_status = "failed"
+                print(
+                    style(
+                        tr(f"  Ping-Sweep fehlgeschlagen: {error}", f"  Ping sweep failed: {error}"),
+                        GOLD,
+                    )
+                )
         else:
+            sweep_status = "unavailable"
             print(
                 style(
                     tr(
@@ -1084,6 +1206,7 @@ def run_network_check(
     current = read_arp_table()
     if not current:
         print(f"  {style('•', GOLD)} {tr('Keine Geräte in der ARP-Tabelle gefunden.', 'No devices found in the ARP table.')}\n")
+        record_network_scan(scan_target, selection, sweep_status, 0, 0)
         return (0, 0)
 
     known: dict[str, dict[str, str]] = {} if reset else load_devices()
@@ -1143,12 +1266,14 @@ def run_network_check(
             merged[mac] = entry
         save_devices(merged)
         print(style(f"  {tr('Gespeichert in', 'Saved to')}: {DB_FILE.name}\n", DIM))
+        record_network_scan(scan_target, selection, sweep_status, len(current), 0)
         return (len(current), 0)
 
     if new_macs:
         print(style(tr(f"  Hinweis: Neue Geräte bleiben markiert bis [X] Basis neu setzen ({DB_FILE.name}).", f"  Note: New devices stay flagged until [X] Reset baseline ({DB_FILE.name}).") + "\n", DIM))
     else:
         print(style(f"  {tr('Vergleichsstand', 'Baseline')}: {DB_FILE.name}\n", DIM))
+    record_network_scan(scan_target, selection, sweep_status, len(current), len(new_macs))
     return (len(current), len(new_macs))
 
 
@@ -2181,13 +2306,13 @@ def history_screen(state: dict) -> str:
         }
         clear_screen()
         draw_nav_bar("history")
-        total_events = count_events()
+        total_events = count_history_entries()
         if mode == "alarme":
-            shown = load_events(alerts_only=True, search=search_query)
+            shown = load_history_events(alerts_only=True, search=search_query)
         elif mode in ("network", "files"):
-            shown = load_events(kind=mode, search=search_query)
+            shown = load_history_events(kind=mode, search=search_query)
         else:
-            shown = load_events(search=search_query)
+            shown = load_history_events(search=search_query)
 
         search_info = f" · «{search_query}»" if search_query else ""
         draw_header(
@@ -2330,7 +2455,7 @@ def main() -> int:
         set_language(str(saved_settings["lang"]))
 
     if args.export_logs:
-        events = load_events()
+        events = load_history_events()
         out_path = Path(args.export_out) if args.export_out else None
         saved = export_events(events, args.export_logs, out_path, redact=args.redact)
         if args.json:
