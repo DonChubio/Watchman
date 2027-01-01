@@ -7,7 +7,8 @@ An interactive, zero-dependency Python security watcher (bilingual **English / D
 ## Requirements
 
 - Python 3.10 or newer (standard library only)
-- `arp` (and optionally `ping` for subnet sweeps)
+- `arp` for the network inventory
+- Optional ping sweep: `ping` and network information tools (`ip` on Linux, `route`/`ifconfig` on macOS, PowerShell on Windows). The sweep is skipped if subnet information is unavailable.
 
 ## Getting Started
 
@@ -36,7 +37,7 @@ New devices and file changes remain flagged until you explicitly confirm them vi
 - Network check with ping sweep: `python3 watchman.py --network --ping-subnet`
 - Watch multiple folders: `python3 watchman.py --files -d /path/one -d /path/two`
 - Ignore patterns & file limit: `python3 watchman.py --files --ignore "*.log,*.tmp" --max-files 1000`
-- Export event logs: `python3 watchman.py --export-logs md --export-out /path/report.md`
+- Export logs with message redaction: `python3 watchman.py --export-logs md --redact --export-out /path/report.md`
 - JSON output for scripts/cron: `python3 watchman.py --once --json`
 - With live notifications (macOS): `python3 watchman.py --watch 30 --notify`
 - Reset baselines: `python3 watchman.py --reset-baseline`
@@ -50,3 +51,5 @@ python3 -m unittest discover -s tests -v
 ## Notice
 
 Use only on your own network and your own directories. Baselines and event logs are stored transaction-safely in SQLite (`watchman.db`, Python stdlib `sqlite3`); any existing legacy files (`known_devices.json`, `file_baseline.json`, `watchman_events.jsonl`) are migrated automatically on first run. The database and default exports (`watchman.db*`, `watchman_export_*`) stay local and are excluded via `.gitignore`.
+
+`--redact` replaces exported event messages with `[REDACTED]` while keeping timestamps, scope, and level. The optional ping sweep detects the default-route subnet and skips networks with more than 254 possible targets.

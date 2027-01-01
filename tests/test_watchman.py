@@ -1,5 +1,6 @@
 import contextlib
 import csv
+import ipaddress
 import io
 import json
 import os
@@ -72,6 +73,57 @@ class WatchmanTestCase(unittest.TestCase):
             parsed,
             {"aa:0b:cc:dd:ee:01": {"ip": "192.168.1.1", "hostname": "router.local"}},
         )
+
+    def test_detect_default_route_subnet_on_linux(self) -> None:
+        results = [
+            mock.Mock(stdout="192.0.2.1 via 10.0.0.1 dev eth0 src 10.0.0.4 uid 1000\n"),
+            mock.Mock(stdout="2: eth0 inet 10.0.0.4/20 brd 10.0.15.255 scope global eth0\n"),
+        ]
+        with (
+            mock.patch.object(watchman.sys, "platform", "linux"),
+            mock.patch.object(watchman.subprocess, "run", side_effect=results),
+        ):
+            interface = watchman.detect_local_interface()
+        self.assertEqual(interface, ipaddress.IPv4Interface("10.0.0.4/20"))
+
+    def test_detect_default_route_subnet_on_macos(self) -> None:
+        results = [
+            mock.Mock(stdout="   gateway: 192.168.1.1\n interface: en0\n"),
+            mock.Mock(stdout="en0: flags=8863<UP>\n\tinet 192.168.1.23 netmask 0xffffff00 broadcast 192.168.1.255\n"),
+        ]
+        with (
+            mock.patch.object(watchman.sys, "platform", "darwin"),
+            mock.patch.object(watchman.subprocess, "run", side_effect=results),
+        ):
+            interface = watchman.detect_local_interface()
+        self.assertEqual(interface, ipaddress.IPv4Interface("192.168.1.23/24"))
+
+    def test_detect_default_route_subnet_on_windows(self) -> None:
+        with (
+            mock.patch.object(watchman.sys, "platform", "win32"),
+            mock.patch.object(watchman.subprocess, "run", return_value=mock.Mock(stdout="10.30.0.15/22\n")),
+        ):
+            interface = watchman.detect_local_interface()
+        self.assertEqual(interface, ipaddress.IPv4Interface("10.30.0.15/22"))
+
+    def test_network_check_uses_detected_subnet_for_opt_in_sweep(self) -> None:
+        interface = ipaddress.IPv4Interface("192.168.10.4/23")
+        with contextlib.redirect_stdout(io.StringIO()):
+            with (
+                mock.patch.object(watchman, "detect_local_interface", return_value=interface),
+                mock.patch.object(watchman, "ping_local_subnet") as ping_sweep,
+                mock.patch.object(watchman, "read_arp_table", return_value={}),
+            ):
+                watchman.run_network_check(ping_subnet=True)
+        ping_sweep.assert_called_once_with(interface)
+
+    def test_ping_sweep_skips_subnets_above_target_limit(self) -> None:
+        interface = ipaddress.IPv4Interface("10.0.0.1/8")
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            with mock.patch.object(watchman, "ping_host") as ping:
+                watchman.ping_local_subnet(interface)
+        ping.assert_not_called()
+        self.assertIn("übersprungen", output.getvalue())
 
     def test_sqlite_wal_and_legacy_migration(self) -> None:
         leg_dir = self.tmp / "legacy"
@@ -249,6 +301,25 @@ class WatchmanTestCase(unittest.TestCase):
             rows = list(csv.reader(fh))
         self.assertEqual(rows[0], ["timestamp", "kind", "level", "message"])
         self.assertEqual(len(rows), 2)
+
+    def test_export_redaction_hides_messages_in_all_formats(self) -> None:
+        events = [
+            {
+                "timestamp": "2027-01-01 20:00:00",
+                "kind": "network",
+                "level": "alert",
+                "message": "New device 192.168.1.42 aa:bb:cc:dd:ee:ff router.home",
+            }
+        ]
+        original_message = events[0]["message"]
+        for fmt in ("md", "json", "csv"):
+            path = watchman.export_events(events, fmt, self.tmp / f"redacted.{fmt}", redact=True)
+            content = path.read_text(encoding="utf-8")
+            self.assertIn("[REDACTED]", content)
+            self.assertNotIn("192.168.1.42", content)
+            self.assertNotIn("aa:bb:cc:dd:ee:ff", content)
+            self.assertNotIn("router.home", content)
+        self.assertEqual(events[0]["message"], original_message)
 
     def test_bilingual_nav_widths_and_language_box_alignment(self) -> None:
         for lang in ("de", "en"):

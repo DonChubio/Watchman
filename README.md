@@ -7,7 +7,8 @@ Ein interaktiver Sicherheits-Wächter auf Python-Basis (ohne externe Abhängigke
 ## Voraussetzungen
 
 - Python 3.10 oder neuer (nur Standardbibliothek)
-- `arp` (und optional `ping` für den Ping-Sweep)
+- `arp` für die Netzwerkliste
+- Optionaler Ping-Sweep: `ping` und Netzwerkinformationen (`ip` unter Linux, `route`/`ifconfig` unter macOS, PowerShell unter Windows). Ohne verfügbare Netzwerkinformationen wird der Sweep übersprungen.
 
 ## Starten (mit interaktiven Seiten)
 
@@ -37,7 +38,7 @@ Neue Geräte und Dateiänderungen bleiben so lange markiert, bis der Vergleichss
 - Nur Heimnetz (mit Ping-Refresh): `python3 watchman.py --network --ping-subnet`
 - Mehrere Ordner überwachen: `python3 watchman.py --files -d /pfad/eins -d /pfad/zwei`
 - Mit Ignorier-Mustern & Limit: `python3 watchman.py --files --ignore "*.log,*.tmp" --max-files 1000`
-- Logs exportieren: `python3 watchman.py --export-logs md --export-out /pfad/bericht.md`
+- Logs datensparsam exportieren: `python3 watchman.py --export-logs md --redact --export-out /pfad/bericht.md`
 - JSON-Ausgabe für Skripte/Cronjobs: `python3 watchman.py --once --json`
 - Mit Live-Benachrichtigungen (macOS): `python3 watchman.py --watch 30 --notify`
 - Vergleichsstand neu speichern: `python3 watchman.py --reset-baseline`
@@ -51,3 +52,5 @@ python3 -m unittest discover -s tests -v
 ## Hinweis
 
 Nur im eigenen Netzwerk und für eigene Verzeichnisse verwenden. Vergleichsstände und Ereignis-Logs werden transaktionssicher in SQLite (`watchman.db`, Python-Standardbibliothek `sqlite3`) gespeichert; vorhandene Alt-Dateien (`known_devices.json`, `file_baseline.json`, `watchman_events.jsonl`) werden beim ersten Start automatisch übernommen. Datenbank und Standard-Exporte (`watchman.db*`, `watchman_export_*`) bleiben lokal und sind per `.gitignore` ausgeschlossen.
+
+Mit `--redact` werden Nachrichteninhalte in exportierten Ereignissen durch `[REDACTED]` ersetzt; Zeitstempel, Bereich und Stufe bleiben erhalten. Der Ping-Sweep ermittelt das Subnetz der Standardroute und wird bei mehr als 254 möglichen Zielen übersprungen.
