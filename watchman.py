@@ -851,6 +851,76 @@ def detect_local_interface() -> ipaddress.IPv4Interface | None:
     return None
 
 
+def detect_named_interface(interface_name: str) -> ipaddress.IPv4Interface | None:
+    """Findet eine IPv4-Adresse mit Präfix für eine ausdrücklich benannte Schnittstelle."""
+    if not interface_name.strip():
+        return None
+
+    try:
+        if sys.platform.startswith("linux"):
+            result = subprocess.run(
+                ["ip", "-o", "-4", "addr", "show", "dev", interface_name],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            )
+            for cidr in re.findall(r"\binet\s+(\d+(?:\.\d+){3}/\d+)", result.stdout):
+                interface = _parse_ipv4_interface(cidr)
+                if interface:
+                    return interface
+            return None
+
+        if sys.platform == "darwin":
+            result = subprocess.run(
+                ["ifconfig", interface_name],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            )
+            address_match = re.search(
+                r"^\s*inet\s+(\d+(?:\.\d+){3})\s+netmask\s+(0x[0-9a-fA-F]+|\d+(?:\.\d+){3})",
+                result.stdout,
+                re.MULTILINE,
+            )
+            if not address_match:
+                return None
+            address, netmask = address_match.groups()
+            if netmask.startswith("0x"):
+                netmask = str(ipaddress.IPv4Address(int(netmask, 16)))
+            return _parse_ipv4_interface(f"{address}/{netmask}")
+
+        if sys.platform.startswith("win"):
+            command = (
+                "Get-NetIPAddress -AddressFamily IPv4 | "
+                "Select-Object InterfaceAlias, IPAddress, PrefixLength | "
+                "ConvertTo-Json -Compress"
+            )
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            )
+            if not result.stdout.strip():
+                return None
+            addresses = json.loads(result.stdout.lstrip("\ufeff"))
+            if isinstance(addresses, dict):
+                addresses = [addresses]
+            for address in addresses:
+                if address.get("InterfaceAlias") != interface_name:
+                    continue
+                cidr = f"{address['IPAddress']}/{address['PrefixLength']}"
+                interface = _parse_ipv4_interface(cidr)
+                if interface:
+                    return interface
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return None
+    return None
+
+
 def ping_host(ip: str) -> None:
     if sys.platform == "darwin":
         cmd = ["ping", "-c", "1", "-W", "300", ip]
@@ -914,14 +984,18 @@ def read_arp_table() -> dict[str, dict[str, str]]:
     return parse_arp_output(result.stdout)
 
 
-def run_network_check(ping_subnet: bool, reset: bool = False) -> tuple[int, int]:
+def run_network_check(
+    ping_subnet: bool,
+    reset: bool = False,
+    network_interface: ipaddress.IPv4Interface | None = None,
+) -> tuple[int, int]:
     """Führt den Heimnetz-Check aus. Rückgabe: (aktive Geräte, neue Geräte)."""
     print(style(tr("╭─ HEIMNETZ-CHECK ─────────────────────────────────────", "╭─ NETWORK CHECK ──────────────────────────────────────"), CYAN))
     print(f"{style('│', CYAN)} {style(tr('Prüft bekannte & neue Geräte über die ARP-Tabelle.', 'Checks known & new devices via the ARP table.'), DIM)}")
     print(style("╰──────────────────────────────────────────────────────", CYAN))
 
     if ping_subnet:
-        local_interface = detect_local_interface()
+        local_interface = network_interface or detect_local_interface()
         if local_interface:
             ping_local_subnet(local_interface)
         else:
@@ -1646,7 +1720,11 @@ def network_screen(state: dict) -> str:
         draw_nav_bar("network")
         ping_status = tr("Ping EIN", "Ping ON") if state["ping_subnet"] else tr("nur ARP", "ARP only")
         draw_header(tr("HEIMNETZ-CHECK", "NETWORK CHECK"), f"{tr('Modus', 'Mode')}: {ping_status}")
-        run_network_check(ping_subnet=state["ping_subnet"], reset=reset_next)
+        run_network_check(
+            ping_subnet=state["ping_subnet"],
+            reset=reset_next,
+            network_interface=state["network_interface"],
+        )
         reset_next = False
 
         ping_val = tr("EIN", "ON") if state["ping_subnet"] else tr("AUS", "OFF")
@@ -1722,7 +1800,10 @@ def full_check_screen(state: dict) -> str:
         ping_status = tr("Ping EIN", "Ping ON") if state["ping_subnet"] else tr("nur ARP", "ARP only")
         date_fmt = "%d.%m.%Y %H:%M:%S" if _LANG == "de" else "%Y-%m-%d %H:%M:%S"
         draw_header(tr("KOMPLETT-CHECK", "FULL CHECK"), f"{datetime.now().strftime(date_fmt)} · {ping_status}")
-        run_network_check(ping_subnet=state["ping_subnet"])
+        run_network_check(
+            ping_subnet=state["ping_subnet"],
+            network_interface=state["network_interface"],
+        )
         run_file_checks(
             state["watch_dirs"],
             max_files=state["max_files"],
@@ -1765,7 +1846,10 @@ def run_live_watch(state: dict, interactive: bool = False) -> str:
                 draw_nav_bar("live")
             now = datetime.now().strftime("%H:%M:%S")
             draw_header(tr("LIVE-ÜBERWACHUNG", "LIVE WATCH"), f"{tr('Runde', 'Round')} {round_num} · {now} · {tr('alle', 'every')} {interval}s")
-            run_network_check(ping_subnet=state["ping_subnet"])
+            run_network_check(
+                ping_subnet=state["ping_subnet"],
+                network_interface=state["network_interface"],
+            )
             run_file_checks(
                 state["watch_dirs"],
                 max_files=state["max_files"],
@@ -1861,7 +1945,11 @@ def settings_screen(state: dict) -> str:
             clear_screen()
             draw_nav_bar("settings")
             draw_header(tr("VERGLEICHSSTAND NEU SETZEN", "RESET BASELINES"), tr("Aktueller Zustand wird als 'normal' gespeichert", "Current state will be saved as 'normal'"))
-            run_network_check(ping_subnet=state["ping_subnet"], reset=True)
+            run_network_check(
+                ping_subnet=state["ping_subnet"],
+                reset=True,
+                network_interface=state["network_interface"],
+            )
             run_file_checks(
                 state["watch_dirs"],
                 reset=True,
@@ -2037,6 +2125,17 @@ def main() -> int:
     parser.add_argument("--once", action="store_true", help="Einmal ohne Menü durchlaufen / Run once without menu.")
     parser.add_argument("--watch", type=int, metavar="SEC", help="Dauerüberwachung starten / Start live watch.")
     parser.add_argument("--ping-subnet", action="store_true", help="ARP-Tabelle per Ping-Sweep auffrischen / Refresh ARP via ping sweep.")
+    network_target = parser.add_mutually_exclusive_group()
+    network_target.add_argument(
+        "--interface",
+        metavar="NAME",
+        help="Schnittstelle für den Ping-Sweep (aktiviert ihn) / Interface for ping sweep (enables it).",
+    )
+    network_target.add_argument(
+        "--subnet",
+        metavar="CIDR",
+        help="IPv4-Subnetz für den Ping-Sweep (aktiviert ihn) / IPv4 subnet for ping sweep (enables it).",
+    )
     parser.add_argument("-d", "--dir", action="append", default=None, help="Ordner für den Datei-Tracker (mehrfach nutzbar) / Watched folder (repeatable).")
     parser.add_argument("--ignore", default="", help="Kommagetrennte Ignorier-Muster / Comma-separated ignore patterns.")
     parser.add_argument("--max-files", type=int, default=MAX_FILES, help=f"Maximale Dateianzahl / Max files (default: {MAX_FILES}).")
@@ -2050,6 +2149,16 @@ def main() -> int:
 
     if args.redact and not args.export_logs:
         parser.error("--redact requires --export-logs.")
+
+    network_interface = None
+    if args.subnet is not None:
+        network_interface = _parse_ipv4_interface(args.subnet)
+        if network_interface is None:
+            parser.error("--subnet must be a valid, usable IPv4 CIDR.")
+    elif args.interface is not None:
+        network_interface = detect_named_interface(args.interface)
+        if network_interface is None:
+            parser.error(f"Could not find a usable IPv4 address for interface {args.interface!r}.")
 
     saved_settings = load_settings()
     if args.lang:
@@ -2093,7 +2202,8 @@ def main() -> int:
 
     state = {
         "watch_dirs": watch_dirs,
-        "ping_subnet": bool(args.ping_subnet) or default_ping,
+        "ping_subnet": bool(args.ping_subnet or network_interface) or default_ping,
+        "network_interface": network_interface,
         "interval": max(5, args.watch) if args.watch else max(5, default_interval),
         "ignore_patterns": parse_ignore_patterns(args.ignore) if args.ignore else default_ignore,
         "max_files": max(10, args.max_files) if args.max_files != MAX_FILES else max(10, default_max_files),
@@ -2101,7 +2211,15 @@ def main() -> int:
     }
     set_notifications_enabled(state["notifications"])
 
-    direct_mode = args.network or args.files or args.once or args.reset_baseline or args.watch is not None or args.json
+    direct_mode = (
+        args.network
+        or args.files
+        or args.once
+        or args.reset_baseline
+        or args.watch is not None
+        or args.json
+        or network_interface is not None
+    )
     if not direct_mode and sys.stdin.isatty() and sys.stdout.isatty():
         return interactive_menu(state, choose_language=(args.lang is None))
 
@@ -2109,8 +2227,8 @@ def main() -> int:
         run_live_watch(state)
         return 0
 
-    run_net = args.network or not args.files
-    run_fil = args.files or not args.network
+    run_net = args.network or network_interface is not None or not args.files
+    run_fil = args.files or not args.network and network_interface is None
 
     if args.json:
         buf = io.StringIO()
@@ -2118,7 +2236,11 @@ def main() -> int:
         file_result = None
         with contextlib.redirect_stdout(buf):
             if run_net:
-                active, new_cnt = run_network_check(ping_subnet=state["ping_subnet"], reset=args.reset_baseline)
+                active, new_cnt = run_network_check(
+                    ping_subnet=state["ping_subnet"],
+                    reset=args.reset_baseline,
+                    network_interface=state["network_interface"],
+                )
                 net_result = {"active_devices": active, "new_devices": new_cnt}
             if run_fil:
                 checked, changes, incomplete = run_file_checks(
@@ -2150,7 +2272,11 @@ def main() -> int:
     print()
     draw_header("SCAN", datetime.now().strftime("%d.%m.%Y %H:%M:%S"))
     if run_net:
-        run_network_check(ping_subnet=state["ping_subnet"], reset=args.reset_baseline)
+        run_network_check(
+            ping_subnet=state["ping_subnet"],
+            reset=args.reset_baseline,
+            network_interface=state["network_interface"],
+        )
     if run_fil:
         run_file_checks(
             state["watch_dirs"],
