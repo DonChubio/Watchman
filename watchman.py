@@ -33,6 +33,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Literal, TypedDict
 
 try:
     import termios
@@ -62,6 +63,26 @@ MAX_FILES = 500
 MAX_EVENTS = 500
 MAX_NETWORK_SCANS = 5_000
 MAX_PING_SWEEP_HOSTS = 254
+
+
+SecurityStatus = Literal["ok", "needs_attention", "unknown", "unsupported"]
+
+
+class SecurityCheck(TypedDict):
+    id: str
+    label: str
+    status: SecurityStatus
+    detail: str
+    recommendation: str
+
+
+class SecurityAuditReport(TypedDict):
+    checked_at: str
+    platform: str
+    read_only: bool
+    checks: list[SecurityCheck]
+    summary: dict[SecurityStatus, int]
+
 
 # Merkt sich, welche DB-Datei bereits initialisiert wurde
 _INITIALIZED_DBS: set[Path] = set()
@@ -1277,6 +1298,167 @@ def run_network_check(
     return (len(current), len(new_macs))
 
 
+def run_security_posture_check() -> SecurityAuditReport:
+    checked_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    check_definitions = (
+        (
+            "firewall",
+            tr("macOS-Firewall", "macOS firewall"),
+            ["/usr/libexec/ApplicationFirewall/socketfilterfw", "--getglobalstate"],
+            tr("Firewall aktivieren.", "Enable the firewall."),
+        ),
+        (
+            "filevault",
+            "FileVault",
+            ["fdesetup", "status"],
+            tr("FileVault aktivieren und die Wiederherstellung sicher verwahren.", "Enable FileVault and store its recovery key safely."),
+        ),
+        (
+            "automatic_updates",
+            tr("Automatische Update-Prüfung", "Automatic update checks"),
+            ["softwareupdate", "--schedule"],
+            tr("Automatische Update-Prüfungen aktivieren.", "Enable automatic update checks."),
+        ),
+    )
+    checks: list[SecurityCheck] = []
+
+    if sys.platform != "darwin":
+        for check_id, label, _command, recommendation in check_definitions:
+            checks.append(
+                {
+                    "id": check_id,
+                    "label": label,
+                    "status": "unsupported",
+                    "detail": tr(
+                        "Diese Prüfung wird derzeit nur unter macOS unterstützt.",
+                        "This check is currently supported on macOS only.",
+                    ),
+                    "recommendation": recommendation,
+                }
+            )
+    else:
+        for check_id, label, command, recommendation in check_definitions:
+            try:
+                result = subprocess.run(
+                    command,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as error:
+                checks.append(
+                    {
+                        "id": check_id,
+                        "label": label,
+                        "status": "unknown",
+                        "detail": tr(
+                            f"Prüfung konnte nicht ausgeführt werden: {error}",
+                            f"Could not run check: {error}",
+                        ),
+                        "recommendation": recommendation,
+                    }
+                )
+                continue
+
+            stdout = (result.stdout or "").strip()
+            stderr = (result.stderr or "").strip()
+            if result.returncode != 0:
+                detail = stderr or stdout or tr(
+                    f"Der Befehl endete mit Exit-Code {result.returncode}.",
+                    f"Command exited with status {result.returncode}.",
+                )
+                checks.append(
+                    {
+                        "id": check_id,
+                        "label": label,
+                        "status": "unknown",
+                        "detail": detail,
+                        "recommendation": recommendation,
+                    }
+                )
+                continue
+
+            normalized = stdout.casefold()
+            status: SecurityStatus
+            if check_id == "firewall":
+                if "firewall is enabled" in normalized or "state = 1" in normalized:
+                    status = "ok"
+                    detail = tr("Die macOS-Firewall ist aktiviert.", "The macOS firewall is enabled.")
+                elif "firewall is disabled" in normalized or "state = 0" in normalized:
+                    status = "needs_attention"
+                    detail = tr("Die macOS-Firewall ist deaktiviert.", "The macOS firewall is disabled.")
+                else:
+                    status = "unknown"
+                    detail = tr("Der Firewall-Status konnte nicht erkannt werden.", "Could not interpret the firewall status.")
+            elif check_id == "filevault":
+                if "filevault is on" in normalized:
+                    status = "ok"
+                    detail = tr("FileVault ist aktiviert.", "FileVault is enabled.")
+                elif "filevault is off" in normalized:
+                    status = "needs_attention"
+                    detail = tr("FileVault ist deaktiviert.", "FileVault is disabled.")
+                else:
+                    status = "unknown"
+                    detail = tr("Der FileVault-Status konnte nicht erkannt werden.", "Could not interpret the FileVault status.")
+            else:
+                if re.search(r"automatic check is (?:on|enabled)\b", normalized):
+                    status = "ok"
+                    detail = tr("Automatische Update-Prüfungen sind aktiviert.", "Automatic update checks are enabled.")
+                elif re.search(r"automatic check is (?:off|disabled)\b", normalized):
+                    status = "needs_attention"
+                    detail = tr("Automatische Update-Prüfungen sind deaktiviert.", "Automatic update checks are disabled.")
+                else:
+                    status = "unknown"
+                    detail = tr("Der Status automatischer Update-Prüfungen konnte nicht erkannt werden.", "Could not interpret the automatic update check status.")
+
+            checks.append(
+                {
+                    "id": check_id,
+                    "label": label,
+                    "status": status,
+                    "detail": detail,
+                    "recommendation": recommendation if status != "ok" else "",
+                }
+            )
+
+    statuses: tuple[SecurityStatus, ...] = ("ok", "needs_attention", "unknown", "unsupported")
+    summary: dict[SecurityStatus, int] = {
+        status: sum(check["status"] == status for check in checks) for status in statuses
+    }
+    return {
+        "checked_at": checked_at,
+        "platform": "macOS" if sys.platform == "darwin" else sys.platform,
+        "read_only": True,
+        "checks": checks,
+        "summary": summary,
+    }
+
+
+def security_posture_exit_code(report: SecurityAuditReport) -> int:
+    checks = report["checks"]
+    if any(check["status"] == "needs_attention" for check in checks):
+        return 1
+    if any(check["status"] in {"unknown", "unsupported"} for check in checks):
+        return 2
+    return 0
+
+
+def print_security_posture_report(report: SecurityAuditReport) -> None:
+    labels = {
+        "ok": (tr("OK", "OK"), GREEN),
+        "needs_attention": (tr("Handlungsbedarf", "Needs attention"), RED),
+        "unknown": (tr("Nicht ermittelbar", "Unknown"), GOLD),
+        "unsupported": (tr("Nicht unterstützt", "Unsupported"), DIM),
+    }
+    print(style(tr("SICHERHEITSPRÜFUNG (nur lesend)", "SECURITY AUDIT (read-only)"), CYAN))
+    for check in report["checks"]:
+        label, color = labels[check["status"]]
+        print(f"  {style('•', color)} {check['label']}: {style(label, color)} — {check['detail']}")
+        if check["recommendation"] and check["status"] != "ok":
+            print(f"    {tr('Empfehlung', 'Recommendation')}: {check['recommendation']}")
+
+
 # ---------------------------------------------------------------------------
 # Modul 2: Dateiänderungs-Tracker (Schneller Metadaten-Cache + SHA-256)
 # ---------------------------------------------------------------------------
@@ -2410,6 +2592,7 @@ def main() -> int:
     parser.add_argument("--network", action="store_true", help="Direkt nur den Heimnetz-Check ausführen / Run network check only.")
     parser.add_argument("--files", action="store_true", help="Direkt nur den Datei-Tracker ausführen / Run file tracker only.")
     parser.add_argument("--once", action="store_true", help="Einmal ohne Menü durchlaufen / Run once without menu.")
+    parser.add_argument("--security-audit", action="store_true", help="Nur lesende Sicherheitsprüfung des eigenen macOS-Geräts / Run a read-only security audit of this macOS device.")
     parser.add_argument("--watch", type=int, metavar="SEC", help="Dauerüberwachung starten / Start live watch.")
     parser.add_argument("--ping-subnet", action="store_true", help="ARP-Tabelle per Ping-Sweep auffrischen / Refresh ARP via ping sweep.")
     network_target = parser.add_mutually_exclusive_group()
@@ -2430,9 +2613,35 @@ def main() -> int:
     parser.add_argument("--export-out", default=None, help="Zielpfad für --export-logs / Target path for --export-logs.")
     parser.add_argument("--redact", action="store_true", help="Nachrichten im Ereignis-Export schwärzen / Redact event export messages.")
     parser.add_argument("--notify", action="store_true", help="Native Benachrichtigungen aktivieren / Enable live notifications.")
-    parser.add_argument("--json", action="store_true", help="Maschinenlesbare JSON-Ausgabe für CLI-Scans / Emit JSON output for CLI scans.")
+    parser.add_argument("--json", action="store_true", help="Maschinenlesbare JSON-Ausgabe / Emit machine-readable JSON.")
     parser.add_argument("--reset-baseline", action="store_true", help="Vergleichsstand neu speichern / Reset baselines.")
     args = parser.parse_args()
+
+    if args.security_audit:
+        if (
+            args.network
+            or args.files
+            or args.once
+            or args.watch is not None
+            or args.ping_subnet
+            or args.interface is not None
+            or args.subnet is not None
+            or args.dir
+            or args.ignore
+            or args.export_logs
+            or args.export_out
+            or args.redact
+            or args.reset_baseline
+        ):
+            parser.error("--security-audit cannot be combined with scan, export, or reset options.")
+        if args.lang:
+            set_language(args.lang)
+        report = run_security_posture_check()
+        if args.json:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+        else:
+            print_security_posture_report(report)
+        return security_posture_exit_code(report)
 
     if args.redact and not args.export_logs:
         parser.error("--redact requires --export-logs.")

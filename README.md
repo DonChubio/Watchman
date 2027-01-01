@@ -44,6 +44,8 @@ Neue Geräte und Dateiänderungen bleiben so lange markiert, bis der Vergleichss
 - JSON-Ausgabe für Skripte/Cronjobs: `python3 watchman.py --once --json`
 - Mit Live-Benachrichtigungen (macOS): `python3 watchman.py --watch 30 --notify`
 - Vergleichsstand neu speichern: `python3 watchman.py --reset-baseline`
+- macOS-Sicherheitsstatus nur lesend prüfen: `python3 watchman.py --security-audit`
+- Sicherheitsbericht als JSON: `python3 watchman.py --security-audit --json`
 
 ## Tests
 
@@ -54,5 +56,7 @@ python3 -m unittest discover -s tests -v
 ## Hinweis
 
 Nur im eigenen Netzwerk und für eigene Verzeichnisse verwenden. Vergleichsstände und Ereignis-Logs werden transaktionssicher in SQLite (`watchman.db`, Python-Standardbibliothek `sqlite3`) gespeichert; vorhandene Alt-Dateien (`known_devices.json`, `file_baseline.json`, `watchman_events.jsonl`) werden beim ersten Start automatisch übernommen. Datenbank und Standard-Exporte (`watchman.db*`, `watchman_export_*`) bleiben lokal und sind per `.gitignore` ausgeschlossen.
+
+`--security-audit` prüft unter macOS lesend Firewall, FileVault und automatische Update-Prüfungen. Es ändert keine Systemeinstellungen, installiert keine Updates und benötigt keine Administratorrechte. Exit-Code `0` bedeutet alle Prüfungen OK, `1` mindestens ein Befund mit Handlungsbedarf und `2` mindestens eine nicht ermittelbare oder nicht unterstützte Prüfung ohne Befund mit Handlungsbedarf.
 
 Mit `--redact` werden Nachrichteninhalte in exportierten Ereignissen durch `[REDACTED]` ersetzt; Zeitstempel, Bereich und Stufe bleiben erhalten. Das Scan-Ziel (automatisch, Interface oder CIDR) wird in den Einstellungen gespeichert. `--interface` und `--subnet` überschreiben diese Auswahl nur für den aktuellen Aufruf. Ist ein gespeichertes Interface nicht verfügbar, zeigt Watchman einen Hinweis und verwendet die automatische Erkennung. Scan-Zusammenfassungen werden getrennt von Gerätealarmen gespeichert; die letzten 5.000 bleiben erhalten und erscheinen im Verlauf sowie im Export.

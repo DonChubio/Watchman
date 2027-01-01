@@ -43,6 +43,8 @@ New devices and file changes remain flagged until you explicitly confirm them vi
 - JSON output for scripts/cron: `python3 watchman.py --once --json`
 - With live notifications (macOS): `python3 watchman.py --watch 30 --notify`
 - Reset baselines: `python3 watchman.py --reset-baseline`
+- Read-only macOS security check: `python3 watchman.py --security-audit`
+- Security report as JSON: `python3 watchman.py --security-audit --json`
 
 ## Tests
 
@@ -53,5 +55,7 @@ python3 -m unittest discover -s tests -v
 ## Notice
 
 Use only on your own network and your own directories. Baselines and event logs are stored transaction-safely in SQLite (`watchman.db`, Python stdlib `sqlite3`); any existing legacy files (`known_devices.json`, `file_baseline.json`, `watchman_events.jsonl`) are migrated automatically on first run. The database and default exports (`watchman.db*`, `watchman_export_*`) stay local and are excluded via `.gitignore`.
+
+`--security-audit` checks the macOS firewall, FileVault, and automatic update checks without changing system settings, installing updates, or requiring administrator privileges. Exit code `0` means all checks passed, `1` means at least one finding needs attention, and `2` means at least one check could not be determined or is unsupported and no finding needs attention.
 
 `--redact` replaces exported event messages with `[REDACTED]` while keeping timestamps, scope, and level. The scan target (automatic, interface, or CIDR) is persisted in Settings. `--interface` and `--subnet` override the saved target for the current invocation only. If a saved interface is unavailable, Watchman warns and falls back to automatic detection. Scan summaries are stored separately from device alerts; the latest 5,000 are retained and included in History and exports.

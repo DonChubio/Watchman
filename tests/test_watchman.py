@@ -74,6 +74,79 @@ class WatchmanTestCase(unittest.TestCase):
             {"aa:0b:cc:dd:ee:01": {"ip": "192.168.1.1", "hostname": "router.local"}},
         )
 
+    def test_macos_security_audit_reports_firewall_filevault_and_update_checks(self) -> None:
+        results = [
+            mock.Mock(returncode=0, stdout="Firewall is enabled. (State = 1)", stderr=""),
+            mock.Mock(returncode=0, stdout="FileVault is Off.", stderr=""),
+            mock.Mock(returncode=0, stdout="Automatic check is off", stderr=""),
+        ]
+        with (
+            mock.patch.object(watchman.sys, "platform", "darwin"),
+            mock.patch.object(watchman.subprocess, "run", side_effect=results) as run,
+        ):
+            report = watchman.run_security_posture_check()
+
+        self.assertEqual(
+            [check["status"] for check in report["checks"]],
+            ["ok", "needs_attention", "needs_attention"],
+        )
+        self.assertEqual(report["summary"]["ok"], 1)
+        self.assertEqual(report["summary"]["needs_attention"], 2)
+        self.assertEqual(watchman.security_posture_exit_code(report), 1)
+        self.assertEqual(
+            [call.args[0] for call in run.call_args_list],
+            [
+                ["/usr/libexec/ApplicationFirewall/socketfilterfw", "--getglobalstate"],
+                ["fdesetup", "status"],
+                ["softwareupdate", "--schedule"],
+            ],
+        )
+        self.assertTrue(all(call.kwargs["check"] is False for call in run.call_args_list))
+
+    def test_security_audit_unsupported_platform_runs_no_commands(self) -> None:
+        with (
+            mock.patch.object(watchman.sys, "platform", "linux"),
+            mock.patch.object(watchman.subprocess, "run") as run,
+        ):
+            report = watchman.run_security_posture_check()
+        self.assertEqual(report["summary"]["unsupported"], 3)
+        self.assertEqual(watchman.security_posture_exit_code(report), 2)
+        run.assert_not_called()
+
+    def test_security_audit_reports_unknown_when_system_command_fails(self) -> None:
+        results = [
+            mock.Mock(returncode=1, stdout="", stderr="permission denied"),
+            mock.Mock(returncode=1, stdout="", stderr="permission denied"),
+            mock.Mock(returncode=1, stdout="", stderr="permission denied"),
+        ]
+        with (
+            mock.patch.object(watchman.sys, "platform", "darwin"),
+            mock.patch.object(watchman.subprocess, "run", side_effect=results),
+        ):
+            report = watchman.run_security_posture_check()
+        self.assertEqual(report["summary"]["unknown"], 3)
+        self.assertEqual(watchman.security_posture_exit_code(report), 2)
+        self.assertTrue(all("permission denied" in check["detail"] for check in report["checks"]))
+
+    def test_security_audit_cli_emits_json_without_loading_settings(self) -> None:
+        report: watchman.SecurityAuditReport = {
+            "checked_at": "2027-01-02 00:00:00",
+            "platform": "macOS",
+            "read_only": True,
+            "checks": [],
+            "summary": {"ok": 0, "needs_attention": 0, "unknown": 0, "unsupported": 0},
+        }
+        with (
+            mock.patch.object(watchman.sys, "argv", ["watchman.py", "--security-audit", "--json"]),
+            mock.patch.object(watchman, "load_settings") as load_settings,
+            mock.patch.object(watchman, "run_security_posture_check", return_value=report),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            result = watchman.main()
+        self.assertEqual(result, 0)
+        self.assertEqual(json.loads(output.getvalue()), report)
+        load_settings.assert_not_called()
+
     def test_detect_default_route_subnet_on_linux(self) -> None:
         results = [
             mock.Mock(stdout="192.0.2.1 via 10.0.0.1 dev eth0 src 10.0.0.4 uid 1000\n"),
