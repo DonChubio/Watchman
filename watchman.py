@@ -349,47 +349,61 @@ def _open_db() -> sqlite3.Connection:
     """Öffnet die lokale SQLite-Datenbank (WAL-Modus) und legt das Schema bei Bedarf an."""
     DB_FILE.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(DB_FILE), timeout=10.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    if DB_FILE not in _INITIALIZED_DBS:
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS devices (
-                mac TEXT PRIMARY KEY,
-                ip TEXT NOT NULL DEFAULT '',
-                hostname TEXT NOT NULL DEFAULT '',
-                alias TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS baseline_folders (
-                folder TEXT PRIMARY KEY,
-                updated_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS file_baselines (
-                folder TEXT NOT NULL,
-                rel_path TEXT NOT NULL,
-                sha256 TEXT NOT NULL,
-                size INTEGER NOT NULL DEFAULT -1,
-                mtime_ns INTEGER NOT NULL DEFAULT -1,
-                PRIMARY KEY (folder, rel_path)
-            );
-            CREATE TABLE IF NOT EXISTS events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                level TEXT NOT NULL,
-                message TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_events_kind_level ON events (kind, level, id);
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            """
-        )
-        _INITIALIZED_DBS.add(DB_FILE)
-        _migrate_legacy_json(conn)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        if DB_FILE not in _INITIALIZED_DBS:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS devices (
+                    mac TEXT PRIMARY KEY,
+                    ip TEXT NOT NULL DEFAULT '',
+                    hostname TEXT NOT NULL DEFAULT '',
+                    alias TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS baseline_folders (
+                    folder TEXT PRIMARY KEY,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS file_baselines (
+                    folder TEXT NOT NULL,
+                    rel_path TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    size INTEGER NOT NULL DEFAULT -1,
+                    mtime_ns INTEGER NOT NULL DEFAULT -1,
+                    PRIMARY KEY (folder, rel_path)
+                );
+                CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    level TEXT NOT NULL,
+                    message TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_events_kind_level ON events (kind, level, id);
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                """
+            )
+            _migrate_legacy_json(conn)
+            _INITIALIZED_DBS.add(DB_FILE)
+    except Exception:
+        conn.close()
+        raise
     return conn
+
+
+@contextlib.contextmanager
+def _db_session():
+    conn = _open_db()
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 def _migrate_legacy_json(conn: sqlite3.Connection) -> None:
@@ -471,11 +485,8 @@ def _migrate_legacy_json(conn: sqlite3.Connection) -> None:
 
 
 def load_devices() -> dict[str, dict[str, str]]:
-    try:
-        with _open_db() as conn:
-            rows = conn.execute("SELECT mac, ip, hostname, alias FROM devices").fetchall()
-    except sqlite3.Error:
-        return {}
+    with _db_session() as conn:
+        rows = conn.execute("SELECT mac, ip, hostname, alias FROM devices").fetchall()
     result: dict[str, dict[str, str]] = {}
     for row in rows:
         entry: dict[str, str] = {"ip": row["ip"], "hostname": row["hostname"]}
@@ -486,7 +497,7 @@ def load_devices() -> dict[str, dict[str, str]]:
 
 
 def save_devices(devices: dict[str, dict[str, str]]) -> None:
-    with _open_db() as conn:
+    with _db_session() as conn:
         conn.execute("DELETE FROM devices")
         rows = [
             (mac, str(info.get("ip", "")), str(info.get("hostname", "")), str(info.get("alias", "")))
@@ -500,7 +511,7 @@ def save_devices(devices: dict[str, dict[str, str]]) -> None:
 
 
 def upsert_device(mac: str, ip: str, hostname: str, alias: str = "") -> None:
-    with _open_db() as conn:
+    with _db_session() as conn:
         conn.execute(
             "INSERT OR REPLACE INTO devices (mac, ip, hostname, alias) VALUES (?, ?, ?, ?)",
             (mac, ip, hostname, alias),
@@ -509,20 +520,17 @@ def upsert_device(mac: str, ip: str, hostname: str, alias: str = "") -> None:
 
 def load_folder_baseline(folder_key: str) -> dict[str, dict[str, int | str]] | None:
     """Gibt None zurück, wenn der Ordner noch nie erfasst wurde, {} bei leerem Ordner."""
-    try:
-        with _open_db() as conn:
-            tracked = conn.execute(
-                "SELECT 1 FROM baseline_folders WHERE folder = ?",
-                (folder_key,),
-            ).fetchone()
-            if tracked is None:
-                return None
-            rows = conn.execute(
-                "SELECT rel_path, sha256, size, mtime_ns FROM file_baselines WHERE folder = ?",
-                (folder_key,),
-            ).fetchall()
-    except sqlite3.Error:
-        return None
+    with _db_session() as conn:
+        tracked = conn.execute(
+            "SELECT 1 FROM baseline_folders WHERE folder = ?",
+            (folder_key,),
+        ).fetchone()
+        if tracked is None:
+            return None
+        rows = conn.execute(
+            "SELECT rel_path, sha256, size, mtime_ns FROM file_baselines WHERE folder = ?",
+            (folder_key,),
+        ).fetchall()
     return {
         row["rel_path"]: {
             "sha256": row["sha256"],
@@ -536,7 +544,7 @@ def load_folder_baseline(folder_key: str) -> dict[str, dict[str, int | str]] | N
 def save_folder_baseline(folder_key: str, entries: dict[str, dict[str, int | str]]) -> None:
     """Speichert die Baseline genau eines Ordners transaktionssicher in SQLite."""
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with _open_db() as conn:
+    with _db_session() as conn:
         conn.execute(
             "INSERT OR REPLACE INTO baseline_folders (folder, updated_at) VALUES (?, ?)",
             (folder_key, now),
@@ -555,11 +563,8 @@ def save_folder_baseline(folder_key: str, entries: dict[str, dict[str, int | str
 
 def load_settings() -> dict[str, object]:
     """Lädt gespeicherte Sitzungseinstellungen aus SQLite."""
-    try:
-        with _open_db() as conn:
-            rows = conn.execute("SELECT key, value FROM settings").fetchall()
-    except sqlite3.Error:
-        return {}
+    with _db_session() as conn:
+        rows = conn.execute("SELECT key, value FROM settings").fetchall()
     result: dict[str, object] = {}
     for row in rows:
         try:
@@ -580,22 +585,16 @@ def save_settings(state: dict) -> None:
         "max_files": int(state.get("max_files", MAX_FILES)),
         "notifications": bool(state.get("notifications", False)),
     }
-    try:
-        with _open_db() as conn:
-            conn.executemany(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
-                [(key, json.dumps(val, ensure_ascii=False)) for key, val in payload.items()],
-            )
-    except sqlite3.Error:
-        pass
+    with _db_session() as conn:
+        conn.executemany(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+            [(key, json.dumps(val, ensure_ascii=False)) for key, val in payload.items()],
+        )
 
 
 def count_events() -> int:
-    try:
-        with _open_db() as conn:
-            return int(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
-    except sqlite3.Error:
-        return 0
+    with _db_session() as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
 
 
 def load_events(
@@ -617,21 +616,18 @@ def load_events(
         clauses.append("message LIKE ? COLLATE NOCASE")
         params.append(f"%{query_text}%")
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    try:
-        with _open_db() as conn:
-            if limit is not None:
-                rows = conn.execute(
-                    f"SELECT timestamp, kind, level, message FROM events {where} ORDER BY id DESC LIMIT ?",
-                    (*params, limit),
-                ).fetchall()
-                rows = list(reversed(rows))
-            else:
-                rows = conn.execute(
-                    f"SELECT timestamp, kind, level, message FROM events {where} ORDER BY id ASC",
-                    params,
-                ).fetchall()
-    except sqlite3.Error:
-        return []
+    with _db_session() as conn:
+        if limit is not None:
+            rows = conn.execute(
+                f"SELECT timestamp, kind, level, message FROM events {where} ORDER BY id DESC LIMIT ?",
+                (*params, limit),
+            ).fetchall()
+            rows = list(reversed(rows))
+        else:
+            rows = conn.execute(
+                f"SELECT timestamp, kind, level, message FROM events {where} ORDER BY id ASC",
+                params,
+            ).fetchall()
     return [
         {
             "timestamp": row["timestamp"],
@@ -645,24 +641,21 @@ def load_events(
 
 def record_event(kind: str, level: str, message: str, event_key: str | None = None) -> None:
     """Protokolliert ein Ereignis atomar in SQLite und benachrichtigt bei neuen Alarmen."""
-    if event_key is not None:
-        if event_key in _ACTIVE_EVENT_KEYS:
-            return
-        _ACTIVE_EVENT_KEYS.add(event_key)
+    if event_key is not None and event_key in _ACTIVE_EVENT_KEYS:
+        return
 
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    try:
-        with _open_db() as conn:
-            conn.execute(
-                "INSERT INTO events (timestamp, kind, level, message) VALUES (?, ?, ?, ?)",
-                (timestamp, kind, level, message),
-            )
-            conn.execute(
-                "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT ?)",
-                (MAX_EVENTS,),
-            )
-    except sqlite3.Error:
-        pass
+    with _db_session() as conn:
+        conn.execute(
+            "INSERT INTO events (timestamp, kind, level, message) VALUES (?, ?, ?, ?)",
+            (timestamp, kind, level, message),
+        )
+        conn.execute(
+            "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT ?)",
+            (MAX_EVENTS,),
+        )
+    if event_key is not None:
+        _ACTIVE_EVENT_KEYS.add(event_key)
 
     if level in ("alert", "warn"):
         title = tr("Watchman Alarm", "Watchman Alert") if level == "alert" else tr("Watchman Hinweis", "Watchman Warning")
@@ -676,12 +669,9 @@ def clear_event_keys(prefix: str) -> None:
 
 
 def clear_events_file() -> None:
+    with _db_session() as conn:
+        conn.execute("DELETE FROM events")
     _ACTIVE_EVENT_KEYS.clear()
-    try:
-        with _open_db() as conn:
-            conn.execute("DELETE FROM events")
-    except sqlite3.Error:
-        pass
 
 
 def export_events(events: list[dict[str, str]], fmt: str, out_path: Path | None = None) -> Path:
@@ -938,6 +928,9 @@ def scan_folder(
     ignore_patterns: tuple[str, ...] | list[str] = (),
 ) -> tuple[dict[str, dict[str, int | str]], bool, dict[str, float | int]]:
     """Scannt einen Ordner; überspringt SHA-256, wenn Größe & mtime_ns unverändert sind."""
+    if max_files < 1:
+        raise ValueError("max_files must be greater than zero")
+
     started = time.perf_counter()
     entries: dict[str, dict[str, int | str]] = {}
     truncated = False
@@ -963,6 +956,11 @@ def scan_folder(
             if not full_path.is_file() or full_path.is_symlink():
                 continue
 
+            if len(entries) >= max_files:
+                truncated = True
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                return entries, truncated, {"hashed": hashed, "cached": cached, "ignored": ignored, "elapsed_ms": elapsed_ms}
+
             prev_entry = previous.get(rel) if previous else None
             if (
                 prev_entry is not None
@@ -986,11 +984,6 @@ def scan_folder(
                 }
                 hashed += 1
 
-            if len(entries) >= max_files:
-                truncated = True
-                elapsed_ms = (time.perf_counter() - started) * 1000.0
-                return entries, truncated, {"hashed": hashed, "cached": cached, "ignored": ignored, "elapsed_ms": elapsed_ms}
-
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     return entries, truncated, {"hashed": hashed, "cached": cached, "ignored": ignored, "elapsed_ms": elapsed_ms}
 
@@ -1000,7 +993,7 @@ def run_file_check(
     reset: bool = False,
     max_files: int = MAX_FILES,
     ignore_patterns: tuple[str, ...] | list[str] = (),
-) -> tuple[int, int]:
+) -> tuple[int, int, bool]:
     """Führt den Datei-Check aus. Rückgabe: (geprüfte Dateien, Änderungen gesamt)."""
     print(style(tr("╭─ DATEIÄNDERUNGS-TRACKER ─────────────────────────────", "╭─ FILE INTEGRITY TRACKER ─────────────────────────────"), CYAN))
     print(f"{style('│', CYAN)} {tr('Ordner', 'Folder')}: {style(str(folder), BOLD)}")
@@ -1010,7 +1003,7 @@ def run_file_check(
 
     if not folder.exists() or not folder.is_dir():
         print(style(tr(f"  Fehler: Ordner '{folder}' existiert nicht.", f"  Error: Folder '{folder}' does not exist.") + "\n", RED))
-        return (0, 0)
+        return (0, 0, True)
 
     folder_key = str(folder.resolve())
     previous = None if reset else load_folder_baseline(folder_key)
@@ -1037,13 +1030,26 @@ def run_file_check(
         )
     )
 
+    if truncated:
+        print(
+            style(
+                tr(
+                    "  Scan unvollständig; Vergleichsstand und Löschalarme bleiben unverändert.",
+                    "  Scan incomplete; baseline and deletion alerts were left unchanged.",
+                )
+                + "\n",
+                GOLD,
+            )
+        )
+        return (len(current), 0, True)
+
     if previous is None:
         clear_event_keys(f"file:{folder_key}:")
         save_folder_baseline(folder_key, current)
         print(f"  {style('✓', GREEN)} {tr(f'Vergleichsstand erstellt: {len(current)} Datei(en) erfasst.', f'Baseline created: {len(current)} file(s) tracked.')}")
         record_event("files", "info", tr(f"Datei-Basis erstellt ({folder.name}: {len(current)} Dateien)", f"File baseline created ({folder.name}: {len(current)} files)"))
         print(style(f"  {tr('Gespeichert in', 'Saved to')}: {DB_FILE.name}\n", DIM))
-        return (len(current), 0)
+        return (len(current), 0, False)
 
     modified = sorted(
         path for path in current if path in previous and current[path]["sha256"] != previous[path]["sha256"]
@@ -1091,7 +1097,7 @@ def run_file_check(
             )
         print(style(tr(f"  Hinweis: Änderungen bleiben markiert bis [X] Basis neu setzen ({DB_FILE.name}).", f"  Note: Changes stay flagged until [X] Reset baseline ({DB_FILE.name}).") + "\n", DIM))
 
-    return (len(current), changes)
+    return (len(current), changes, False)
 
 
 def run_file_checks(
@@ -1099,12 +1105,13 @@ def run_file_checks(
     reset: bool = False,
     max_files: int = MAX_FILES,
     ignore_patterns: tuple[str, ...] | list[str] = (),
-) -> tuple[int, int]:
+) -> tuple[int, int, bool]:
     """Prüft alle überwachten Ordner nacheinander."""
     total_files = 0
     total_changes = 0
+    incomplete = False
     for folder in folders:
-        files_count, changes_count = run_file_check(
+        files_count, changes_count, folder_incomplete = run_file_check(
             folder,
             reset=reset,
             max_files=max_files,
@@ -1112,7 +1119,8 @@ def run_file_checks(
         )
         total_files += files_count
         total_changes += changes_count
-    return (total_files, total_changes)
+        incomplete = incomplete or folder_incomplete
+    return (total_files, total_changes, incomplete)
 
 
 def format_watch_dirs_summary(folders: list[Path]) -> str:
@@ -1977,7 +1985,7 @@ def main() -> int:
                 active, new_cnt = run_network_check(ping_subnet=state["ping_subnet"], reset=args.reset_baseline)
                 net_result = {"active_devices": active, "new_devices": new_cnt}
             if run_fil:
-                checked, changes = run_file_checks(
+                checked, changes, incomplete = run_file_checks(
                     state["watch_dirs"],
                     reset=args.reset_baseline,
                     max_files=state["max_files"],
@@ -1987,6 +1995,7 @@ def main() -> int:
                     "folders": [str(p) for p in state["watch_dirs"]],
                     "checked_files": checked,
                     "changes": changes,
+                    "incomplete": incomplete,
                 }
         print(
             json.dumps(
@@ -2017,4 +2026,14 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except sqlite3.Error as error:
+        print(
+            style(
+                tr(f"Datenbankfehler: {error}", f"Database error: {error}"),
+                RED,
+            ),
+            file=sys.stderr,
+        )
+        sys.exit(1)

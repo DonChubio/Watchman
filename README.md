@@ -6,7 +6,7 @@ Ein interaktiver Sicherheits-Wächter auf Python-Basis (ohne externe Abhängigke
 
 ## Voraussetzungen
 
-- Python 3 (nur Standardbibliothek)
+- Python 3.10 oder neuer (nur Standardbibliothek)
 - `arp` (und optional `ping` für den Ping-Sweep)
 
 ## Starten (mit interaktiven Seiten)

@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import sqlite3
 import sys
 import tempfile
 import time
@@ -92,9 +93,22 @@ class WatchmanTestCase(unittest.TestCase):
         self.assertEqual(watchman.load_devices()["aa:bb:cc:dd:ee:01"]["alias"], "Main")
         self.assertEqual(watchman.load_folder_baseline(str(leg_dir.resolve()))["old.txt"]["sha256"], leg_hash)
         self.assertEqual(watchman.count_events(), 1)
-        with watchman._open_db() as conn:
+        with watchman._db_session() as conn:
             mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
         self.assertEqual(mode.lower(), "wal")
+
+    def test_database_sessions_close_and_errors_propagate(self) -> None:
+        with watchman._db_session() as conn:
+            conn.execute("SELECT 1")
+        with self.assertRaises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+
+        with mock.patch.object(watchman, "_open_db", side_effect=sqlite3.OperationalError("database unavailable")):
+            with self.assertRaises(sqlite3.OperationalError):
+                watchman.load_settings()
+            with self.assertRaises(sqlite3.OperationalError):
+                watchman.record_event("files", "info", "test", event_key="failed-write")
+        self.assertNotIn("failed-write", watchman._ACTIVE_EVENT_KEYS)
 
     def test_empty_folder_cache_ignore_and_persistent_alerts(self) -> None:
         d1 = self.tmp / "alpha"
@@ -102,7 +116,7 @@ class WatchmanTestCase(unittest.TestCase):
         d1.mkdir()
         d2.mkdir()
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(watchman.run_file_check(d1), (0, 0))
+            self.assertEqual(watchman.run_file_check(d1), (0, 0, False))
         self.assertEqual(watchman.load_folder_baseline(str(d1.resolve())), {})
 
         keep = d1 / "keep.txt"
@@ -111,10 +125,10 @@ class WatchmanTestCase(unittest.TestCase):
         (d2 / "other.txt").write_text("ok")
 
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(watchman.run_file_check(d1, ignore_patterns=["*.log"]), (1, 1))
-            self.assertEqual(watchman.run_file_check(d1, ignore_patterns=["*.log"]), (1, 1))
-            self.assertEqual(watchman.run_file_check(d2), (1, 0))
-            self.assertEqual(watchman.run_file_check(d1, reset=True, ignore_patterns=["*.log"]), (1, 0))
+            self.assertEqual(watchman.run_file_check(d1, ignore_patterns=["*.log"]), (1, 1, False))
+            self.assertEqual(watchman.run_file_check(d1, ignore_patterns=["*.log"]), (1, 1, False))
+            self.assertEqual(watchman.run_file_check(d2), (1, 0, False))
+            self.assertEqual(watchman.run_file_check(d1, reset=True, ignore_patterns=["*.log"]), (1, 0, False))
 
         # Other folder stays intact after resetting d1
         self.assertIn("other.txt", watchman.load_folder_baseline(str(d2.resolve())))
@@ -130,7 +144,44 @@ class WatchmanTestCase(unittest.TestCase):
         future = time.time() + 10
         os.utime(keep, (future, future))
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(watchman.run_file_check(d1, ignore_patterns=["*.log"]), (1, 0))
+            self.assertEqual(watchman.run_file_check(d1, ignore_patterns=["*.log"]), (1, 0, False))
+
+    def test_file_limit_only_truncates_when_more_files_exist(self) -> None:
+        folder = self.tmp / "limited"
+        folder.mkdir()
+        (folder / "a.txt").write_text("first")
+
+        entries, truncated, _ = watchman.scan_folder(folder, max_files=1)
+        self.assertEqual(set(entries), {"a.txt"})
+        self.assertFalse(truncated)
+
+        (folder / "b.txt").write_text("second")
+        entries, truncated, _ = watchman.scan_folder(folder, max_files=1)
+        self.assertEqual(set(entries), {"a.txt"})
+        self.assertTrue(truncated)
+
+    def test_incomplete_file_scan_preserves_baseline(self) -> None:
+        folder = self.tmp / "incomplete"
+        folder.mkdir()
+        (folder / "a.txt").write_text("first")
+        (folder / "b.txt").write_text("second")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(watchman.run_file_check(folder, max_files=10), (2, 0, False))
+
+        folder_key = str(folder.resolve())
+        baseline_before = watchman.load_folder_baseline(folder_key)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(watchman.run_file_check(folder, max_files=1), (1, 0, True))
+        self.assertEqual(watchman.load_folder_baseline(folder_key), baseline_before)
+        self.assertIn("unvollständig", output.getvalue())
+
+        fresh = self.tmp / "fresh"
+        fresh.mkdir()
+        (fresh / "a.txt").write_text("first")
+        (fresh / "b.txt").write_text("second")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(watchman.run_file_check(fresh, max_files=1), (1, 0, True))
+        self.assertIsNone(watchman.load_folder_baseline(str(fresh.resolve())))
 
     def test_network_alerts_persist_and_aliases_survive_reset(self) -> None:
         watchman.read_arp_table = lambda: {"aa:bb:cc:dd:ee:01": {"ip": "192.168.1.1", "hostname": "fritz.box"}}

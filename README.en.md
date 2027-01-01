@@ -6,7 +6,7 @@ An interactive, zero-dependency Python security watcher (bilingual **English / D
 
 ## Requirements
 
-- Python 3 (standard library only)
+- Python 3.10 or newer (standard library only)
 - `arp` (and optionally `ping` for subnet sweeps)
 
 ## Getting Started
