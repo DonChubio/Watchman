@@ -33,6 +33,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -44,6 +45,13 @@ try:
 except ImportError:  # Windows-Fallback
     termios = None
     tty = None
+
+try:
+    from watchdog.events import FileSystemEventHandler
+    from watchdog.observers import Observer
+except ImportError:
+    FileSystemEventHandler = None
+    Observer = None
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_FILE = BASE_DIR / "watchman.db"
@@ -73,6 +81,7 @@ MAX_PING_SWEEP_HOSTS = 254
 MAX_PROTECTED_FOLDER_ENTRIES = 10_000
 MAX_STARTUP_ITEMS = 2_000
 LIVE_FILE_CHECK_INTERVAL = 2
+EVENT_WATCH_FALLBACK_INTERVAL = 60
 FILE_LIST_SKIP_THRESHOLD = 10
 
 
@@ -106,6 +115,55 @@ _LANG = "de"
 _NOTIFICATIONS_ENABLED = False
 _BASELINE_INTEGRITY_COMPROMISED = False
 _BASELINE_INTEGRITY_WARNING = ""
+
+
+if FileSystemEventHandler is not None:
+    class _FileChangeHandler(FileSystemEventHandler):
+        def __init__(self, changed: threading.Event) -> None:
+            self.changed = changed
+
+        def on_any_event(self, event: object) -> None:
+            if getattr(event, "is_directory", True) or getattr(
+                event, "event_type", ""
+            ) not in ("created", "modified", "deleted", "moved"):
+                return
+            paths = [getattr(event, "src_path", None), getattr(event, "dest_path", None)]
+            relevant_paths = [path for path in paths if isinstance(path, str)]
+            if relevant_paths and all(Path(path).name in IGNORE_FILES for path in relevant_paths):
+                return
+            self.changed.set()
+else:
+    _FileChangeHandler = None
+
+
+def start_file_observer(watch_dirs: list[object], changed: threading.Event):
+    if Observer is None or _FileChangeHandler is None:
+        return None
+    observer = Observer()
+    handler = _FileChangeHandler(changed)
+    scheduled = 0
+    for raw_dir in watch_dirs:
+        folder = Path(str(raw_dir)).expanduser()
+        if not folder.is_dir():
+            continue
+        try:
+            observer.schedule(handler, str(folder.resolve()), recursive=True)
+        except OSError as error:
+            print(
+                style(
+                    tr(
+                        f"  Ereignisüberwachung für {folder} nicht verfügbar ({error}); Fallback-Scan bleibt aktiv.",
+                        f"  Event monitoring unavailable for {folder} ({error}); fallback scan remains active.",
+                    ),
+                    GOLD,
+                )
+            )
+            continue
+        scheduled += 1
+    if not scheduled:
+        return None
+    observer.start()
+    return observer
 
 
 def set_language(lang: str) -> None:
@@ -424,7 +482,10 @@ def _open_db() -> sqlite3.Connection:
                     timestamp TEXT NOT NULL,
                     kind TEXT NOT NULL,
                     level TEXT NOT NULL,
-                    message TEXT NOT NULL
+                    message TEXT NOT NULL,
+                    event_key TEXT,
+                    active INTEGER NOT NULL DEFAULT 0,
+                    acknowledged_at TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_events_kind_level ON events (kind, level, id);
                 CREATE TABLE IF NOT EXISTS network_scans (
@@ -448,6 +509,18 @@ def _open_db() -> sqlite3.Connection:
             }
             if "text_snapshot" not in baseline_columns:
                 conn.execute("ALTER TABLE file_baselines ADD COLUMN text_snapshot TEXT")
+            event_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(events)").fetchall()
+            }
+            if "event_key" not in event_columns:
+                conn.execute("ALTER TABLE events ADD COLUMN event_key TEXT")
+            if "active" not in event_columns:
+                conn.execute("ALTER TABLE events ADD COLUMN active INTEGER NOT NULL DEFAULT 0")
+            if "acknowledged_at" not in event_columns:
+                conn.execute("ALTER TABLE events ADD COLUMN acknowledged_at TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_events_event_key_active ON events (event_key, active, id)"
+            )
             _migrate_legacy_json(conn)
             _INITIALIZED_DBS.add(DB_FILE)
     except Exception:
@@ -568,6 +641,89 @@ def save_devices(devices: dict[str, dict[str, str]]) -> None:
                 "INSERT OR REPLACE INTO devices (mac, ip, hostname, alias) VALUES (?, ?, ?, ?)",
                 rows,
             )
+
+
+def preview_baseline_reset(
+    watch_dirs: list[Path],
+    include_network: bool = True,
+    include_files: bool = True,
+) -> dict[str, object]:
+    preview: dict[str, object] = {}
+    if include_network:
+        known = load_devices()
+        current = read_arp_table()
+        preview["network"] = {
+            "known_devices": len(known),
+            "visible_devices": len(current),
+            "new_devices": [
+                f"{current[mac]['ip']} {mac}" for mac in sorted(current.keys() - known.keys())
+            ],
+            "changed_ips": [
+                f"{mac}: {known[mac]['ip']} -> {current[mac]['ip']}"
+                for mac in sorted(current.keys() & known.keys())
+                if known[mac].get("ip") != current[mac]["ip"]
+            ],
+        }
+    if include_files:
+        folders = []
+        for folder in watch_dirs:
+            baseline = load_folder_baseline(str(folder.resolve()))
+            folders.append(
+                {
+                    "folder": str(folder),
+                    "previous_files": len(baseline) if baseline is not None else None,
+                }
+            )
+        preview["files"] = folders
+    return preview
+
+
+def print_baseline_reset_preview(preview: dict[str, object]) -> None:
+    print(style(tr("VORSCHAU: VERGLEICHSSTÄNDE", "PREVIEW: BASELINES"), CYAN))
+    network = preview.get("network")
+    if isinstance(network, dict):
+        print(
+            tr(
+                f"  Netzwerk: {network['known_devices']} bekannte Geräte; "
+                f"{network['visible_devices']} aktuell sichtbar.",
+                f"  Network: {network['known_devices']} known devices; "
+                f"{network['visible_devices']} currently visible.",
+            )
+        )
+        for label, key in (
+            (tr("Neue Geräte", "New devices"), "new_devices"),
+            (tr("Geänderte IPs", "Changed IPs"), "changed_ips"),
+        ):
+            entries = network[key]
+            if entries:
+                print(f"    {label}: {', '.join(entries[:8])}")
+                if len(entries) > 8:
+                    print(tr(f"    … und {len(entries) - 8} weitere", f"    … and {len(entries) - 8} more"))
+    folders = preview.get("files")
+    if isinstance(folders, list):
+        for entry in folders:
+            count = entry["previous_files"]
+            previous = tr("keine vorhandene Baseline", "no existing baseline") if count is None else tr(
+                f"{count} Dateien bisher", f"{count} files currently"
+            )
+            print(f"  {tr('Dateien', 'Files')}: {entry['folder']} ({previous})")
+
+
+def confirm_baseline_reset(preview: dict[str, object]) -> bool:
+    print_baseline_reset_preview(preview)
+    try:
+        answer = input(
+            style(
+                tr(
+                    "\n  ╰─▸ Vergleichsstände mit dem aktuellen Zustand ersetzen? (j/N): ",
+                    "\n  ╰─▸ Replace baselines with the current state? (y/N): ",
+                ),
+                GOLD,
+            )
+        ).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer in ("j", "y")
 
 
 def upsert_device(mac: str, ip: str, hostname: str, alias: str = "") -> None:
@@ -847,12 +1003,151 @@ def save_settings(state: dict) -> None:
         "max_files": int(state.get("max_files", MAX_FILES)),
         "notifications": bool(state.get("notifications", False)),
         "text_diffs": bool(state.get("text_diffs", False)),
+        "event_watch": bool(state.get("event_watch", False)),
     }
     with _db_session() as conn:
         conn.executemany(
             "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
             [(key, json.dumps(val, ensure_ascii=False)) for key, val in payload.items()],
         )
+
+
+def autostart_config_path() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "LaunchAgents" / "com.watchman.security-monitor.plist"
+    if sys.platform.startswith("linux"):
+        return Path.home() / ".config" / "systemd" / "user" / "watchman.service"
+    raise RuntimeError(tr("Autostart wird nur auf macOS und Linux unterstützt.", "Autostart is supported only on macOS and Linux."))
+
+
+def quote_systemd_argument(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def manage_autostart(action: str, interval: int = 30) -> str:
+    path = autostart_config_path()
+    if action == "status":
+        if not path.exists():
+            return tr("Autostart ist nicht installiert.", "Autostart is not installed.")
+        if sys.platform == "darwin":
+            command = ["launchctl", "print", f"gui/{os.getuid()}/com.watchman.security-monitor"]
+        else:
+            command = ["systemctl", "--user", "is-active", "watchman.service"]
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+        except OSError as error:
+            raise RuntimeError(str(error)) from error
+        if result.returncode == 0:
+            return tr("Autostart ist installiert und aktiv.", "Autostart is installed and active.")
+        return tr("Autostart ist installiert, aber derzeit nicht aktiv.", "Autostart is installed but not currently active.")
+
+    if action == "remove":
+        if not path.exists():
+            return tr("Autostart war nicht installiert.", "Autostart was not installed.")
+        if sys.platform == "darwin":
+            service = f"gui/{os.getuid()}/com.watchman.security-monitor"
+            try:
+                status = subprocess.run(
+                    ["launchctl", "print", service],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            except OSError as error:
+                raise RuntimeError(str(error)) from error
+            command = ["launchctl", "bootout", service] if status.returncode == 0 else None
+        else:
+            command = ["systemctl", "--user", "disable", "--now", "watchman.service"]
+        if command is not None:
+            try:
+                result = subprocess.run(command, capture_output=True, text=True, check=False)
+            except OSError as error:
+                raise RuntimeError(str(error)) from error
+            if result.returncode != 0:
+                raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "Autostart service could not be stopped.")
+        path.unlink()
+        if sys.platform.startswith("linux"):
+            try:
+                subprocess.run(
+                    ["systemctl", "--user", "daemon-reload"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+            except (OSError, subprocess.CalledProcessError) as error:
+                detail = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)
+                raise RuntimeError(detail) from error
+        return tr("Autostart wurde entfernt.", "Autostart was removed.")
+
+    if action != "install":
+        raise ValueError(f"Unknown autostart action: {action}")
+
+    executable = str(Path(sys.executable).resolve())
+    script = str((BASE_DIR / "watchman.py").resolve())
+    interval = max(5, int(interval))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "darwin":
+        service = f"gui/{os.getuid()}/com.watchman.security-monitor"
+        try:
+            status = subprocess.run(
+                ["launchctl", "print", service],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if status.returncode == 0:
+                subprocess.run(
+                    ["launchctl", "bootout", service],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+        except (OSError, subprocess.CalledProcessError) as error:
+            detail = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)
+            raise RuntimeError(detail) from error
+        payload = {
+            "Label": "com.watchman.security-monitor",
+            "ProgramArguments": [executable, script, "--watch", str(interval)],
+            "RunAtLoad": True,
+            "KeepAlive": True,
+            "StandardOutPath": str(BASE_DIR / "watchman-autostart.log"),
+            "StandardErrorPath": str(BASE_DIR / "watchman-autostart-error.log"),
+        }
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_bytes(plistlib.dumps(payload))
+        os.replace(temporary, path)
+        command = ["launchctl", "bootstrap", f"gui/{os.getuid()}", str(path)]
+    else:
+        contents = (
+            "[Unit]\nDescription=Watchman home network and file monitor\n\n"
+            "[Service]\nType=simple\n"
+            f"ExecStart={quote_systemd_argument(executable)} {quote_systemd_argument(script)} --watch {interval}\n"
+            "Restart=on-failure\nRestartSec=5\n\n"
+            "[Install]\nWantedBy=default.target\n"
+        )
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_text(contents, encoding="utf-8")
+        os.replace(temporary, path)
+        command = ["systemctl", "--user", "daemon-reload"]
+        try:
+            subprocess.run(command, capture_output=True, text=True, check=True)
+            subprocess.run(
+                ["systemctl", "--user", "enable", "--now", "watchman.service"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        except (OSError, subprocess.CalledProcessError) as error:
+            detail = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)
+            raise RuntimeError(detail) from error
+        return tr("Autostart installiert und gestartet.", "Autostart installed and started.")
+
+    try:
+        subprocess.run(command, capture_output=True, text=True, check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        detail = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)
+        raise RuntimeError(detail) from error
+    return tr("Autostart installiert und gestartet.", "Autostart installed and started.")
 
 
 def count_events() -> int:
@@ -872,7 +1167,8 @@ def load_events(
     kind: str | None = None,
     alerts_only: bool = False,
     search: str = "",
-) -> list[dict[str, str]]:
+    include_status: bool = False,
+) -> list[dict[str, object]]:
     """Lädt gespeicherte Ereignisse per SQL (älteste zuerst; optional gefiltert/durchsucht)."""
     clauses: list[str] = []
     params: list[object] = []
@@ -886,27 +1182,40 @@ def load_events(
         clauses.append("message LIKE ? COLLATE NOCASE")
         params.append(f"%{query_text}%")
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    columns = "timestamp, kind, level, message"
+    if include_status:
+        columns += ", id, active, acknowledged_at, event_key"
     with _db_session() as conn:
         if limit is not None:
             rows = conn.execute(
-                f"SELECT timestamp, kind, level, message FROM events {where} ORDER BY id DESC LIMIT ?",
+                f"SELECT {columns} FROM events {where} ORDER BY id DESC LIMIT ?",
                 (*params, limit),
             ).fetchall()
             rows = list(reversed(rows))
         else:
             rows = conn.execute(
-                f"SELECT timestamp, kind, level, message FROM events {where} ORDER BY id ASC",
+                f"SELECT {columns} FROM events {where} ORDER BY id ASC",
                 params,
             ).fetchall()
-    return [
-        {
+    events: list[dict[str, object]] = []
+    for row in rows:
+        item: dict[str, object] = {
             "timestamp": row["timestamp"],
             "kind": row["kind"],
             "level": row["level"],
             "message": row["message"],
         }
-        for row in rows
-    ]
+        if include_status:
+            item.update(
+                {
+                    "id": int(row["id"]),
+                    "active": bool(row["active"]),
+                    "acknowledged_at": row["acknowledged_at"],
+                    "event_key": row["event_key"],
+                }
+            )
+        events.append(item)
+    return events
 
 
 def record_network_scan(
@@ -977,8 +1286,9 @@ def load_history_events(
     kind: str | None = None,
     alerts_only: bool = False,
     search: str = "",
-) -> list[dict[str, str]]:
-    events = load_events(kind=kind, alerts_only=alerts_only, search=search)
+    include_status: bool = False,
+) -> list[dict[str, object]]:
+    events = load_events(kind=kind, alerts_only=alerts_only, search=search, include_status=include_status)
     if not alerts_only and kind in (None, "network"):
         events.extend(load_network_scan_events(search))
     events.sort(key=lambda item: item["timestamp"])
@@ -993,17 +1303,25 @@ def record_event(
     message: str,
     event_key: str | None = None,
     notify: bool = True,
-) -> None:
+) -> bool:
     """Protokolliert ein Ereignis atomar in SQLite und benachrichtigt bei neuen Alarmen."""
     if event_key is not None and event_key in _ACTIVE_EVENT_KEYS:
-        return
+        return False
 
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with _db_session() as conn:
-        conn.execute(
-            "INSERT INTO events (timestamp, kind, level, message) VALUES (?, ?, ?, ?)",
-            (timestamp, kind, level, message),
-        )
+        existing = None
+        if event_key is not None:
+            existing = conn.execute(
+                "SELECT id FROM events WHERE event_key = ? AND active = 1 ORDER BY id DESC LIMIT 1",
+                (event_key,),
+            ).fetchone()
+        if existing is None:
+            conn.execute(
+                "INSERT INTO events (timestamp, kind, level, message, event_key, active) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (timestamp, kind, level, message, event_key, int(event_key is not None)),
+            )
         conn.execute(
             "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT ?)",
             (MAX_EVENTS,),
@@ -1011,13 +1329,18 @@ def record_event(
     if event_key is not None:
         _ACTIVE_EVENT_KEYS.add(event_key)
 
+    if existing is not None:
+        return False
     if notify and level in ("alert", "warn"):
         title = tr("Watchman Alarm", "Watchman Alert") if level == "alert" else tr("Watchman Hinweis", "Watchman Warning")
         send_notification(title, message)
+    return True
 
 
 def record_security_audit(report: SecurityAuditReport) -> None:
     findings = [check for check in report["checks"] if check["status"] != "ok"]
+    active_keys = {f"security:{check['id']}" for check in findings}
+    clear_event_keys_except("security:", active_keys)
     if not findings:
         count = len(report["checks"])
         record_event(
@@ -1039,6 +1362,7 @@ def record_security_audit(report: SecurityAuditReport) -> None:
                 f"{check['label']}: {check['status']} — {check['detail']}",
             ),
             notify=False,
+            event_key=f"security:{check['id']}",
         )
     labels = ", ".join(check["label"] for check in findings[:3])
     if len(findings) > 3:
@@ -1053,9 +1377,34 @@ def record_security_audit(report: SecurityAuditReport) -> None:
 
 
 def clear_event_keys(prefix: str) -> None:
-    for key in list(_ACTIVE_EVENT_KEYS):
-        if key.startswith(prefix):
-            _ACTIVE_EVENT_KEYS.discard(key)
+    clear_event_keys_except(prefix, set())
+
+
+def clear_event_keys_except(prefix: str, keep_keys: set[str]) -> None:
+    resolved: list[tuple[int, str]] = []
+    with _db_session() as conn:
+        rows = conn.execute(
+            "SELECT id, event_key FROM events WHERE active = 1 AND event_key IS NOT NULL"
+        ).fetchall()
+        for row in rows:
+            key = str(row["event_key"])
+            if key.startswith(prefix) and key not in keep_keys:
+                conn.execute("UPDATE events SET active = 0 WHERE id = ?", (row["id"],))
+                resolved.append((int(row["id"]), key))
+    for _, key in resolved:
+        _ACTIVE_EVENT_KEYS.discard(key)
+
+
+def acknowledge_event(event_id: int) -> bool:
+    acknowledged_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with _db_session() as conn:
+        cursor = conn.execute(
+            "UPDATE events SET acknowledged_at = ? "
+            "WHERE id = ? AND active = 1 AND level IN ('alert', 'warn') "
+            "AND acknowledged_at IS NULL",
+            (acknowledged_at, event_id),
+        )
+    return cursor.rowcount == 1
 
 
 def clear_events_file() -> None:
@@ -1496,6 +1845,7 @@ def run_network_check(
 
     current = read_arp_table()
     if not current:
+        clear_event_keys("net:")
         print(f"  {style('•', GOLD)} {tr('Keine Geräte in der ARP-Tabelle gefunden.', 'No devices found in the ARP table.')}\n")
         record_network_scan(scan_target, selection, sweep_status, 0, 0)
         return (0, 0)
@@ -1507,6 +1857,16 @@ def run_network_check(
 
     if first_run:
         clear_event_keys("net:")
+    else:
+        active_network_keys = {f"net:new:{mac}" for mac in new_macs}
+        active_network_keys.update(
+            f"net:ip:{mac}:{current[mac]['ip']}"
+            for mac in seen_macs
+            if known[mac].get("ip") and known[mac].get("ip") != current[mac]["ip"]
+        )
+        clear_event_keys_except("net:", active_network_keys)
+
+    if first_run:
         print(f"  {style('✓', GREEN)} {tr(f'Erster Lauf: {len(current)} Gerät(e) als Vergleichsstand gespeichert.', f'First run: saved {len(current)} device(s) as baseline.')}")
         record_event("network", "info", tr(f"Geräte-Basis gespeichert ({len(current)} Geräte)", f"Device baseline saved ({len(current)} devices)"))
     elif new_macs:
@@ -1514,19 +1874,21 @@ def run_network_check(
     else:
         print(f"  {style('✓', GREEN)} {tr(f'Alles ruhig – keine unbekannten neuen Geräte ({len(current)} aktiv).', f'All clear – no unknown new devices ({len(current)} active).')}")
 
-    # Nicht mehr sichtbare Alarme wieder scharfstellen
-    current_new_keys = {f"net:new:{mac}" for mac in new_macs}
-    for key in list(_ACTIVE_EVENT_KEYS):
-        if key.startswith("net:new:") and key not in current_new_keys:
-            _ACTIVE_EVENT_KEYS.discard(key)
-
+    new_network_alerts = 0
     for mac in new_macs:
         info = current[mac]
         name = format_device_name(info)
         badge = style(tr(" [NEU!]", " [NEW!]"), RED) if not first_run else style(tr(" [Basis]", " [Base]"), DIM)
         print(f"  {style('┃', RED if not first_run else GREEN)} {info['ip']:<15} MAC {mac}{name}{badge}")
         if not first_run:
-            record_event("network", "alert", tr(f"Neues Gerät: {info['ip']} · {mac}{name}", f"New device: {info['ip']} · {mac}{name}"), event_key=f"net:new:{mac}")
+            if record_event(
+                "network",
+                "alert",
+                tr(f"Neues Gerät: {info['ip']} · {mac}{name}", f"New device: {info['ip']} · {mac}{name}"),
+                event_key=f"net:new:{mac}",
+                notify=False,
+            ):
+                new_network_alerts += 1
 
     for mac in seen_macs:
         info = current[mac]
@@ -1536,13 +1898,24 @@ def run_network_check(
         old_ip = known_info.get("ip")
         if old_ip and old_ip != info["ip"]:
             ip_changed = style(tr(f"  (vorher {old_ip})", f"  (was {old_ip})"), GOLD)
-            record_event(
+            if record_event(
                 "network",
                 "warn",
                 tr(f"IP gewechselt: {mac}{name} {old_ip} → {info['ip']}", f"IP changed: {mac}{name} {old_ip} → {info['ip']}"),
                 event_key=f"net:ip:{mac}:{info['ip']}",
-            )
+                notify=False,
+            ):
+                new_network_alerts += 1
         print(f"  {style('┃', DIM)} {info['ip']:<15} MAC {mac}{name}{ip_changed}")
+
+    if new_network_alerts:
+        send_notification(
+            tr("Watchman Netzwerkalarme", "Watchman network alerts"),
+            tr(
+                f"{new_network_alerts} neue Netzwerkänderung(en); Details stehen im Verlauf.",
+                f"{new_network_alerts} new network change(s); see History for details.",
+            ),
+        )
 
     if first_run:
         # Vorhandene Spitznamen beim Reset beibehalten
@@ -2264,7 +2637,7 @@ def hash_file(path: Path, capture_text_snapshot: bool = False) -> tuple[str | No
         try:
             decoded = snapshot_bytes.decode("utf-8")
             if all(char.isprintable() or char in "\t\r\n" for char in decoded):
-                text_snapshot = decoded
+                text_snapshot = decoded.replace("\r\n", "\n").replace("\r", "\n")
         except UnicodeDecodeError:
             pass
     return digest.hexdigest(), text_snapshot
@@ -2642,6 +3015,7 @@ def run_file_check(
     if show_text_diffs:
         update_folder_text_snapshots(folder_key, current)
     skip_details = False
+    new_file_alerts = 0
     if not quiet and skip_large_file_list is not None and changes >= FILE_LIST_SKIP_THRESHOLD:
         skip_details = skip_large_file_list(changes)
 
@@ -2650,9 +3024,7 @@ def run_file_check(
         | {f"file:{folder_key}:add:{p}" for p in added}
         | {f"file:{folder_key}:del:{p}" for p in deleted}
     )
-    for key in list(_ACTIVE_EVENT_KEYS):
-        if key.startswith(f"file:{folder_key}:") and key not in active_file_keys:
-            _ACTIVE_EVENT_KEYS.discard(key)
+    clear_event_keys_except(f"file:{folder_key}:", active_file_keys)
 
     if changes == 0:
         if not quiet:
@@ -2678,39 +3050,54 @@ def run_file_check(
                 )
                 if show_text_diffs:
                     print_text_diff(previous[path], current[path], path)
-            record_event(
+            if record_event(
                 "files",
                 "alert",
                 tr(f"Datei geändert ({folder.name}): {path}", f"File modified ({folder.name}): {path}"),
                 event_key=f"file:{folder_key}:mod:{path}:{str(current[path]['sha256'])[:8]}",
-            )
+                notify=False,
+            ):
+                new_file_alerts += 1
         for path in added:
             if not skip_details:
                 print(
                     f"  {style('┃', GOLD)} {style(tr('[NEU]      ', '[NEW]      '), GOLD)} {path} "
                     f"· {format_file_change_details(current[path], folder / path)}"
                 )
-            record_event(
+            if record_event(
                 "files",
                 "warn",
                 tr(f"Neue Datei ({folder.name}): {path}", f"New file ({folder.name}): {path}"),
                 event_key=f"file:{folder_key}:add:{path}",
-            )
+                notify=False,
+            ):
+                new_file_alerts += 1
         for path in deleted:
             if not skip_details:
                 print(
                     f"  {style('┃', GOLD)} {style(tr('[GELÖSCHT] ', '[DELETED]  '), GOLD)} {path} "
                     f"· {format_file_change_details(previous[path], folder / path)}"
                 )
-            record_event(
+            if record_event(
                 "files",
                 "warn",
                 tr(f"Datei gelöscht ({folder.name}): {path}", f"File deleted ({folder.name}): {path}"),
                 event_key=f"file:{folder_key}:del:{path}",
-            )
+                notify=False,
+            ):
+                new_file_alerts += 1
         if skip_details:
             print(style(tr("  Dateiliste übersprungen; Details bleiben im Verlauf verfügbar.", "  File list skipped; details remain available in History."), DIM))
         print(style(tr(f"  Hinweis: Änderungen bleiben markiert bis [X] Basis neu setzen ({DB_FILE.name}).", f"  Note: Changes stay flagged until [X] Reset baseline ({DB_FILE.name}).") + "\n", DIM))
+
+    if new_file_alerts:
+        send_notification(
+            tr("Watchman Dateiänderungen", "Watchman file changes"),
+            tr(
+                f"{new_file_alerts} neue Dateiänderung(en) in {folder.name}; Details stehen im Verlauf.",
+                f"{new_file_alerts} new file change(s) in {folder.name}; see History for details.",
+            ),
+        )
 
     return (len(current), changes, False)
 
@@ -3405,7 +3792,8 @@ def network_screen(state: dict) -> str:
                 prompt_device_alias(read_arp_table())
                 break
             if key == "x":
-                reset_next = True
+                preview = preview_baseline_reset(state["watch_dirs"], include_files=False)
+                reset_next = confirm_baseline_reset(preview)
                 break
             target = resolve_nav_key(key, "network")
             if target and target != "network":
@@ -3449,7 +3837,8 @@ def files_screen(state: dict) -> str:
                 save_settings(state)
                 break
             if key == "x":
-                reset_next = True
+                preview = preview_baseline_reset(state["watch_dirs"], include_network=False)
+                reset_next = confirm_baseline_reset(preview)
                 break
             target = resolve_nav_key(key, "files")
             if target and target != "files":
@@ -3509,7 +3898,45 @@ def run_live_watch(state: dict, interactive: bool = False) -> str:
     round_num = 0
     next_network_check = 0.0
     next_file_check = 0.0
+    file_changed = threading.Event()
+    observer = None
+    event_watch = bool(state.get("event_watch", False))
     try:
+        if event_watch and Observer is None:
+            print(
+                style(
+                    tr(
+                        "  Optionale Ereignisüberwachung fehlt; installiere watchdog oder nutze den normalen Polling-Modus.",
+                        "  Optional event monitoring is unavailable; install watchdog or use normal polling.",
+                    ),
+                    GOLD,
+                )
+            )
+            event_watch = False
+        if event_watch:
+            try:
+                observer = start_file_observer(state["watch_dirs"], file_changed)
+            except (OSError, RuntimeError) as error:
+                print(
+                    style(
+                        tr(
+                            f"  Ereignisüberwachung konnte nicht starten ({error}); normaler Polling-Modus bleibt aktiv.",
+                            f"  Event monitoring could not start ({error}); normal polling remains active.",
+                        ),
+                        GOLD,
+                    )
+                )
+            event_watch = observer is not None
+        if event_watch and interactive:
+            print(
+                style(
+                    tr(
+                        f"  Ereignisüberwachung aktiv; vollständiger Fallback-Scan alle {EVENT_WATCH_FALLBACK_INTERVAL}s.",
+                        f"  Event monitoring active; full fallback scan every {EVENT_WATCH_FALLBACK_INTERVAL}s.",
+                    ),
+                    DIM,
+                )
+            )
         while True:
             interval = max(1, int(state["interval"]))
             if interactive:
@@ -3522,7 +3949,8 @@ def run_live_watch(state: dict, interactive: bool = False) -> str:
                 draw_header(
                     tr("LIVE-ÜBERWACHUNG", "LIVE WATCH"),
                     f"{tr('Netzwerk-Runde', 'Network round')} {display_round} · {clock} · "
-                    f"{tr('Dateien', 'Files')} {LIVE_FILE_CHECK_INTERVAL}s",
+                    f"{tr('Dateien', 'Files')} "
+                    f"{tr('ereignisbasiert', 'event-based') if event_watch else f'{LIVE_FILE_CHECK_INTERVAL}s'}",
                 )
             if now >= next_network_check:
                 round_num += 1
@@ -3532,7 +3960,8 @@ def run_live_watch(state: dict, interactive: bool = False) -> str:
                     network_target_value=state["network_target_value"],
                 )
                 next_network_check = time.monotonic() + interval
-            if now >= next_file_check:
+            if now >= next_file_check or (event_watch and file_changed.is_set()):
+                file_changed.clear()
                 run_file_checks(
                     state["watch_dirs"],
                     max_files=state["max_files"],
@@ -3541,20 +3970,24 @@ def run_live_watch(state: dict, interactive: bool = False) -> str:
                     scan_progress=make_file_scan_progress() if interactive else None,
                     show_text_diffs=state["text_diffs"],
                 )
-                next_file_check = time.monotonic() + LIVE_FILE_CHECK_INTERVAL
+                file_interval = EVENT_WATCH_FALLBACK_INTERVAL if event_watch else LIVE_FILE_CHECK_INTERVAL
+                next_file_check = time.monotonic() + file_interval
 
             if not interactive:
                 print(
                     style(
                         tr(
-                            f"  Dateiänderungen alle {LIVE_FILE_CHECK_INTERVAL}s; Netzwerk alle {interval}s. (Strg+C zum Beenden)",
-                            f"  File changes every {LIVE_FILE_CHECK_INTERVAL}s; network every {interval}s. (Ctrl+C to stop)",
+                            f"  Dateiänderungen {'ereignisbasiert' if event_watch else f'alle {LIVE_FILE_CHECK_INTERVAL}s'}; Netzwerk alle {interval}s. (Strg+C zum Beenden)",
+                            f"  File changes {'event-based' if event_watch else f'every {LIVE_FILE_CHECK_INTERVAL}s'}; network every {interval}s. (Ctrl+C to stop)",
                         ),
                         DIM,
                     )
                 )
                 delay = min(next_file_check, next_network_check) - time.monotonic()
-                time.sleep(max(0.05, delay))
+                if event_watch:
+                    file_changed.wait(timeout=max(0.05, delay))
+                else:
+                    time.sleep(max(0.05, delay))
                 continue
 
             ping_val = tr("EIN", "ON") if state["ping_subnet"] else tr("AUS", "OFF")
@@ -3562,7 +3995,8 @@ def run_live_watch(state: dict, interactive: bool = False) -> str:
             print_page_footer(
                 f"{style('[R]', GREEN)} {tr('Sofort scannen', 'Scan now')}   {ping_btn}   "
                 f"{style('[I]', CYAN)} {tr('Netzwerkintervall', 'Network interval')} ({interval}s)   "
-                f"{tr('Dateien', 'Files')} ({LIVE_FILE_CHECK_INTERVAL}s)"
+                f"{tr('Dateien', 'Files')} "
+                f"({tr('ereignisbasiert', 'event-based') if event_watch else f'{LIVE_FILE_CHECK_INTERVAL}s'})"
             )
             deadline = min(next_file_check, next_network_check)
             while True:
@@ -3592,6 +4026,10 @@ def run_live_watch(state: dict, interactive: bool = False) -> str:
     except KeyboardInterrupt:
         print()
         return "menu"
+    finally:
+        if observer is not None:
+            observer.stop()
+            observer.join(timeout=5)
 
 
 def settings_screen(state: dict) -> str:
@@ -3615,6 +4053,14 @@ def settings_screen(state: dict) -> str:
         print(f"  {style('[L]', CYAN)} {tr('Datei-Limit ändern          ', 'Change file limit           ')}{style(str(state['max_files']) + tr(' Dateien', ' files'), BOLD)}")
         text_diff_label = style(tr("EIN", "ON"), GREEN) if state["text_diffs"] else style(tr("AUS", "OFF"), DIM)
         print(f"  {style('[D]', CYAN)} {tr('Begrenzte Text-Diffs         ', 'Bounded text diffs          ')}{text_diff_label}")
+        event_watch_label = (
+            style(tr("EIN", "ON"), GREEN)
+            if state.get("event_watch", False)
+            else style(tr("AUS", "OFF"), DIM)
+        )
+        print(f"  {style('[W]', CYAN)} {tr('Ereignisbasierte Datei-Scans ', 'Event-based file scans      ')}{event_watch_label}")
+        if state.get("event_watch", False) and Observer is None:
+            print(style(f"      {tr('Optional: pip install watchdog', 'Optional: pip install watchdog')}", GOLD))
         integrity_label = style(tr("Warnung", "Warning"), GOLD) if _BASELINE_INTEGRITY_COMPROMISED else style(tr("OK", "OK"), GREEN)
         print(f"  {style('[J]', CYAN)} {tr('Integritätssiegel            ', 'Integrity seal              ')}{integrity_label}")
         if _BASELINE_INTEGRITY_COMPROMISED:
@@ -3625,7 +4071,7 @@ def settings_screen(state: dict) -> str:
         print(f"  {style('[B]', ORANGE)} {tr('Feuer-Banner abspielen      ', 'Replay fire banner          ')}{style(tr('(Start-Animation)', '(Startup animation)'), DIM)}")
         print()
         print_page_footer(
-            f"{style('[O]', CYAN)} {tr('Ordner', 'Dir')} {style('[C]', CYAN)} {tr('Schutz', 'Protect')} {style('[P]', CYAN)} Ping {style('[N]', CYAN)} {tr('Ziel', 'Target')} {style('[I]', CYAN)} {tr('Int.', 'Int.')} {style('[G]', CYAN)} {tr('Must.', 'Ign.')} {style('[L]', CYAN)} Lim {style('[D]', CYAN)} Diff {style('[J]', CYAN)} Seal {style('[A]', CYAN)} Alert {style('[T]', CYAN)} DE/EN {style('[X]', GOLD)} Rst {style('[B]', ORANGE)} Fire"
+            f"{style('[O]', CYAN)} {tr('Ordner', 'Dir')} {style('[C]', CYAN)} {tr('Schutz', 'Protect')} {style('[P]', CYAN)} Ping {style('[N]', CYAN)} {tr('Ziel', 'Target')} {style('[I]', CYAN)} {tr('Int.', 'Int.')} {style('[G]', CYAN)} {tr('Must.', 'Ign.')} {style('[L]', CYAN)} Lim {style('[D]', CYAN)} Diff {style('[W]', CYAN)} Watch {style('[J]', CYAN)} Seal {style('[A]', CYAN)} Alert {style('[T]', CYAN)} DE/EN {style('[X]', GOLD)} Rst {style('[B]', ORANGE)} Fire"
         )
 
         key = read_key()
@@ -3655,6 +4101,9 @@ def settings_screen(state: dict) -> str:
         elif key == "d":
             state["text_diffs"] = not state["text_diffs"]
             save_settings(state)
+        elif key == "w":
+            state["event_watch"] = not state.get("event_watch", False)
+            save_settings(state)
         elif key == "j":
             prompt_accept_current_integrity()
         elif key == "a":
@@ -3668,21 +4117,23 @@ def settings_screen(state: dict) -> str:
             clear_screen()
             draw_nav_bar("settings")
             draw_header(tr("VERGLEICHSSTAND NEU SETZEN", "RESET BASELINES"), tr("Aktueller Zustand wird als 'normal' gespeichert", "Current state will be saved as 'normal'"))
-            run_network_check(
-                ping_subnet=state["ping_subnet"],
-                reset=True,
-                network_target_mode=state["network_target_mode"],
-                network_target_value=state["network_target_value"],
-            )
-            run_file_checks(
-                state["watch_dirs"],
-                reset=True,
-                max_files=state["max_files"],
-                ignore_patterns=state["ignore_patterns"],
-                scan_progress=make_file_scan_progress(),
-                show_text_diffs=state["text_diffs"],
-            )
-            wait_for_enter(tr("Enter für zurück zu den Einstellungen...", "Press Enter to return to settings..."))
+            preview = preview_baseline_reset(state["watch_dirs"])
+            if confirm_baseline_reset(preview):
+                run_network_check(
+                    ping_subnet=state["ping_subnet"],
+                    reset=True,
+                    network_target_mode=state["network_target_mode"],
+                    network_target_value=state["network_target_value"],
+                )
+                run_file_checks(
+                    state["watch_dirs"],
+                    reset=True,
+                    max_files=state["max_files"],
+                    ignore_patterns=state["ignore_patterns"],
+                    scan_progress=make_file_scan_progress(),
+                    show_text_diffs=state["text_diffs"],
+                )
+                wait_for_enter(tr("Enter für zurück zu den Einstellungen...", "Press Enter to return to settings..."))
         elif key == "b":
             play_animated_banner()
         else:
@@ -3735,6 +4186,7 @@ def history_screen(state: dict) -> str:
     filters = ("alle", "alarme", "network", "files", "security")
     filter_idx = 0
     search_query = ""
+    selected_index = 0
     while True:
         mode = filters[filter_idx]
         filter_labels = {
@@ -3748,12 +4200,17 @@ def history_screen(state: dict) -> str:
         draw_nav_bar("history")
         total_events = count_history_entries()
         if mode == "alarme":
-            shown = load_history_events(alerts_only=True, search=search_query)
+            shown = load_history_events(alerts_only=True, search=search_query, include_status=True)
         elif mode in ("network", "files", "security"):
-            shown = load_history_events(kind=mode, search=search_query)
+            shown = load_history_events(kind=mode, search=search_query, include_status=True)
         else:
-            shown = load_history_events(search=search_query)
+            shown = load_history_events(search=search_query, include_status=True)
 
+        visible = list(reversed(shown[-18:]))
+        if visible:
+            selected_index = min(selected_index, len(visible) - 1)
+        else:
+            selected_index = 0
         search_info = f" · «{search_query}»" if search_query else ""
         draw_header(
             tr("VERLAUF & EREIGNIS-LOG", "HISTORY & EVENT LOG"),
@@ -3765,30 +4222,44 @@ def history_screen(state: dict) -> str:
         if not shown:
             print(f"  {style('•', DIM)} {tr('Keine passenden Einträge vorhanden.', 'No matching entries found.')}\n")
         else:
-            for item in reversed(shown[-18:]):
+            for index, item in enumerate(visible):
                 ts = item.get("timestamp", "")
                 level = item.get("level", "info")
                 msg = item.get("message", "")
+                marker = "›" if index == selected_index else " "
                 if level == "alert":
                     badge = style(tr("[ALARM]", "[ALERT]"), RED)
                 elif level == "warn":
                     badge = style(tr("[HINW.]", "[WARN] "), GOLD)
                 else:
                     badge = style("[INFO] ", GREEN)
-                print(f"  {style(ts, DIM)}  {badge} {msg}")
+                status = ""
+                if item.get("event_key") is not None and level in ("alert", "warn"):
+                    if item.get("acknowledged_at"):
+                        status = style(tr(" [QUITTIERT]", " [ACKNOWLEDGED]"), DIM)
+                    elif not item.get("active"):
+                        status = style(tr(" [BEHOBEN]", " [RESOLVED]"), DIM)
+                print(f" {style(marker, CYAN)} {style(ts, DIM)}  {badge} {msg}{status}")
             if len(shown) > 18:
                 print(style(tr(f"\n  … {len(shown) - 18} ältere Einträge in {DB_FILE.name}.", f"\n  … {len(shown) - 18} older entries in {DB_FILE.name}."), DIM))
             print()
 
         print_page_footer(
-            f"{style('[F]', CYAN)} {filter_labels[mode]}   {style('[S]', CYAN)} {tr('Suche', 'Search')}   {style('[E]', GREEN)} Export   {style('[R]', GREEN)} {tr('Neu', 'Refresh')}   {style('[C]', GOLD)} {tr('Leeren', 'Clear')}"
+            f"{style('[↑/↓]', CYAN)} {tr('Auswählen', 'Select')}   {style('[A]', GOLD)} {tr('Alarm quittieren', 'Acknowledge alert')}   {style('[F]', CYAN)} {filter_labels[mode]}   {style('[S]', CYAN)} {tr('Suche', 'Search')}   {style('[E]', GREEN)} Export   {style('[R]', GREEN)} {tr('Neu', 'Refresh')}   {style('[C]', GOLD)} {tr('Leeren', 'Clear')}"
         )
         while True:
             key = read_key()
             if key == "ctrl_c":
                 return "menu"
+            if key == "up":
+                selected_index = max(0, selected_index - 1)
+                break
+            if key == "down":
+                selected_index = min(max(0, len(visible) - 1), selected_index + 1)
+                break
             if key == "f":
                 filter_idx = (filter_idx + 1) % len(filters)
+                selected_index = 0
                 break
             if key == "s":
                 try:
@@ -3798,9 +4269,27 @@ def history_screen(state: dict) -> str:
                 search_query = raw_q
                 break
             if key == "e":
-                prompt_export_events(shown)
+                prompt_export_events(
+                    [
+                        {name: item[name] for name in ("timestamp", "kind", "level", "message")}
+                        for item in shown
+                    ]
+                )
                 break
             if key == "r" or key == "enter":
+                break
+            if key == "a":
+                if visible:
+                    selected = visible[selected_index]
+                    event_id = selected.get("id")
+                    if (
+                        isinstance(event_id, int)
+                        and selected.get("active")
+                        and selected.get("event_key") is not None
+                        and selected.get("level") in ("alert", "warn")
+                        and not selected.get("acknowledged_at")
+                    ):
+                        acknowledge_event(event_id)
                 break
             if key == "c":
                 try:
@@ -3893,8 +4382,40 @@ def main() -> int:
     parser.add_argument("--redact", action="store_true", help="Nachrichten im Ereignis-Export schwärzen / Redact event export messages.")
     parser.add_argument("--notify", action="store_true", help="Native Benachrichtigungen aktivieren / Enable live notifications.")
     parser.add_argument("--json", action="store_true", help="Maschinenlesbare JSON-Ausgabe / Emit machine-readable JSON.")
+    parser.add_argument("--preview-reset-baseline", action="store_true", help="Baseline-Reset ohne Änderungen vorschauen / Preview a baseline reset without changing data.")
     parser.add_argument("--reset-baseline", action="store_true", help="Vergleichsstand neu speichern / Reset baselines.")
+    parser.add_argument("--confirm-reset-baseline", action="store_true", help="Vorschau des Baseline-Resets bestätigen / Confirm baseline reset after preview.")
+    autostart = parser.add_mutually_exclusive_group()
+    autostart.add_argument("--install-autostart", action="store_true", help="Autostart installieren / Install autostart.")
+    autostart.add_argument("--remove-autostart", action="store_true", help="Autostart entfernen / Remove autostart.")
+    autostart.add_argument("--autostart-status", action="store_true", help="Autostart-Status anzeigen / Show autostart status.")
     args = parser.parse_args()
+
+    if args.reset_baseline and not args.confirm_reset_baseline:
+        parser.error("--reset-baseline requires --confirm-reset-baseline.")
+    if args.confirm_reset_baseline and not args.reset_baseline:
+        parser.error("--confirm-reset-baseline requires --reset-baseline.")
+    if args.reset_baseline and args.watch is not None:
+        parser.error("--reset-baseline cannot be combined with --watch.")
+    if args.preview_reset_baseline and (args.reset_baseline or args.confirm_reset_baseline or args.watch is not None):
+        parser.error("--preview-reset-baseline cannot be combined with reset or watch options.")
+    if args.reset_baseline and args.export_logs:
+        parser.error("--reset-baseline cannot be combined with --export-logs.")
+    if args.preview_reset_baseline and (args.once or args.export_logs or args.accept_integrity):
+        parser.error("--preview-reset-baseline cannot be combined with scan, export, or integrity options.")
+
+    if args.install_autostart or args.remove_autostart or args.autostart_status:
+        if any((args.security_audit, args.network, args.files, args.once, args.watch is not None, args.reset_baseline, args.preview_reset_baseline, args.export_logs, args.json)):
+            parser.error("Autostart options cannot be combined with scan, audit, export, or reset options.")
+        saved = load_settings()
+        interval = saved.get("interval", 30)
+        try:
+            action = "install" if args.install_autostart else "remove" if args.remove_autostart else "status"
+            print(manage_autostart(action, interval if isinstance(interval, int) else 30))
+        except (OSError, RuntimeError) as error:
+            print(style(tr(f"Autostart fehlgeschlagen: {error}", f"Autostart failed: {error}"), RED), file=sys.stderr)
+            return 1
+        return 0
 
     if args.security_audit:
         if (
@@ -3911,6 +4432,8 @@ def main() -> int:
             or args.export_out
             or args.redact
             or args.reset_baseline
+            or args.confirm_reset_baseline
+            or args.preview_reset_baseline
             or args.text_diffs
             or args.accept_integrity
         ):
@@ -4067,6 +4590,7 @@ def main() -> int:
         "ignore_patterns": parse_ignore_patterns(args.ignore) if args.ignore else default_ignore,
         "max_files": max(10, args.max_files) if args.max_files != MAX_FILES else max(10, default_max_files),
         "text_diffs": bool(args.text_diffs or default_text_diffs),
+        "event_watch": bool(saved_settings.get("event_watch", False)),
         "notifications": bool(args.notify) or default_notify,
     }
     set_notifications_enabled(state["notifications"])
@@ -4076,6 +4600,7 @@ def main() -> int:
         or args.files
         or args.once
         or args.reset_baseline
+        or args.preview_reset_baseline
         or args.watch is not None
         or args.json
         or cli_network_target
@@ -4091,6 +4616,35 @@ def main() -> int:
 
     run_net = args.network or cli_network_target or not args.files
     run_fil = args.files or not args.network and not cli_network_target
+
+    if args.preview_reset_baseline:
+        with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
+            preview = preview_baseline_reset(
+                state["watch_dirs"], include_network=run_net, include_files=run_fil
+            )
+            if not args.json:
+                print_baseline_reset_preview(preview)
+        if args.json:
+            print(json.dumps({"baseline_reset_preview": preview}, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.reset_baseline and args.json:
+        with contextlib.redirect_stdout(sys.stderr):
+            reset_preview = preview_baseline_reset(
+                state["watch_dirs"], include_network=run_net, include_files=run_fil
+            )
+    else:
+        reset_preview = (
+            preview_baseline_reset(state["watch_dirs"], include_network=run_net, include_files=run_fil)
+            if args.reset_baseline
+            else None
+        )
+    if reset_preview is not None:
+        if args.json:
+            with contextlib.redirect_stdout(sys.stderr):
+                print_baseline_reset_preview(reset_preview)
+        else:
+            print_baseline_reset_preview(reset_preview)
 
     if args.json:
         buf = io.StringIO()
@@ -4126,18 +4680,15 @@ def main() -> int:
                         for folder in state["watch_dirs"]
                     ],
                 }
-        print(
-            json.dumps(
-                {
-                    "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "language": _LANG,
-                    "network": net_result,
-                    "files": file_result,
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
-        )
+        result = {
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "language": _LANG,
+            "network": net_result,
+            "files": file_result,
+        }
+        if reset_preview is not None:
+            result["baseline_reset_preview"] = reset_preview
+        print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0
 
     print()
