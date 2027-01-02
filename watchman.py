@@ -35,7 +35,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Callable, Literal, TypedDict
 
 try:
     import termios
@@ -68,6 +68,7 @@ MAX_PING_SWEEP_HOSTS = 254
 MAX_PROTECTED_FOLDER_ENTRIES = 10_000
 MAX_STARTUP_ITEMS = 2_000
 LIVE_FILE_CHECK_INTERVAL = 2
+FILE_LIST_SKIP_THRESHOLD = 10
 
 
 SecurityStatus = Literal["ok", "needs_attention", "unknown", "unsupported"]
@@ -2100,12 +2101,41 @@ def scan_folder(
     return entries, truncated, {"hashed": hashed, "cached": cached, "ignored": ignored, "elapsed_ms": elapsed_ms}
 
 
+def play_file_list_sweep(skipped_count: int) -> None:
+    if not sys.stdout.isatty():
+        return
+    width = 32
+    try:
+        sys.stdout.write("\033[?25l")
+        for position in range(width):
+            sweep = " " * position + style("◆", CYAN) + " " * (width - position - 1)
+            sys.stdout.write(f"\r  {style(tr('DATEI-SWEEP', 'FILE SWEEP'), BLUE)}  {sweep}")
+            sys.stdout.flush()
+            time.sleep(0.025)
+        sys.stdout.write(
+            "\r\033[2K"
+            + style(
+                tr(
+                    f"  ✦ {skipped_count} Dateieinträge übersprungen",
+                    f"  ✦ {skipped_count} file entries skipped",
+                ),
+                GREEN,
+            )
+            + "\n"
+        )
+        sys.stdout.flush()
+    finally:
+        sys.stdout.write("\033[?25h")
+        sys.stdout.flush()
+
+
 def run_file_check(
     folder: Path,
     reset: bool = False,
     max_files: int = MAX_FILES,
     ignore_patterns: tuple[str, ...] | list[str] = (),
     quiet: bool = False,
+    skip_large_file_list: Callable[[int], bool] | None = None,
 ) -> tuple[int, int, bool]:
     """Führt den Datei-Check aus. Rückgabe: (geprüfte Dateien, Änderungen gesamt)."""
     if not quiet:
@@ -2174,6 +2204,9 @@ def run_file_check(
     added = sorted(path for path in current if path not in previous)
     deleted = sorted(path for path in previous if path not in current)
     changes = len(modified) + len(added) + len(deleted)
+    skip_details = False
+    if not quiet and skip_large_file_list is not None and changes >= FILE_LIST_SKIP_THRESHOLD:
+        skip_details = skip_large_file_list(changes)
 
     active_file_keys = (
         {f"file:{folder_key}:mod:{p}:{str(current[p]['sha256'])[:8]}" for p in modified}
@@ -2189,8 +2222,20 @@ def run_file_check(
             print(f"  {style('✓', GREEN)} {tr(f'Keine Änderungen – alle {len(current)} Datei(en) sind unverändert.', f'No changes – all {len(current)} file(s) are unchanged.')}")
             print(style(f"  {tr('Vergleichsstand', 'Baseline')}: {DB_FILE.name}\n", DIM))
     else:
+        if skip_details:
+            print(
+                style(
+                    tr(
+                        f"  {changes} Änderungen: {len(modified)} geändert, {len(added)} neu, {len(deleted)} gelöscht.",
+                        f"  {changes} changes: {len(modified)} modified, {len(added)} added, {len(deleted)} deleted.",
+                    ),
+                    GOLD,
+                )
+            )
+            play_file_list_sweep(changes)
         for path in modified:
-            print(f"  {style('┃', RED)} {style(tr('[GEÄNDERT!]', '[MODIFIED!]'), RED)} {path}")
+            if not skip_details:
+                print(f"  {style('┃', RED)} {style(tr('[GEÄNDERT!]', '[MODIFIED!]'), RED)} {path}")
             record_event(
                 "files",
                 "alert",
@@ -2198,7 +2243,8 @@ def run_file_check(
                 event_key=f"file:{folder_key}:mod:{path}:{str(current[path]['sha256'])[:8]}",
             )
         for path in added:
-            print(f"  {style('┃', GOLD)} {style(tr('[NEU]      ', '[NEW]      '), GOLD)} {path}")
+            if not skip_details:
+                print(f"  {style('┃', GOLD)} {style(tr('[NEU]      ', '[NEW]      '), GOLD)} {path}")
             record_event(
                 "files",
                 "warn",
@@ -2206,13 +2252,16 @@ def run_file_check(
                 event_key=f"file:{folder_key}:add:{path}",
             )
         for path in deleted:
-            print(f"  {style('┃', GOLD)} {style(tr('[GELÖSCHT] ', '[DELETED]  '), GOLD)} {path}")
+            if not skip_details:
+                print(f"  {style('┃', GOLD)} {style(tr('[GELÖSCHT] ', '[DELETED]  '), GOLD)} {path}")
             record_event(
                 "files",
                 "warn",
                 tr(f"Datei gelöscht ({folder.name}): {path}", f"File deleted ({folder.name}): {path}"),
                 event_key=f"file:{folder_key}:del:{path}",
             )
+        if skip_details:
+            print(style(tr("  Dateiliste übersprungen; Details bleiben im Verlauf verfügbar.", "  File list skipped; details remain available in History."), DIM))
         print(style(tr(f"  Hinweis: Änderungen bleiben markiert bis [X] Basis neu setzen ({DB_FILE.name}).", f"  Note: Changes stay flagged until [X] Reset baseline ({DB_FILE.name}).") + "\n", DIM))
 
     return (len(current), changes, False)
@@ -2224,6 +2273,7 @@ def run_file_checks(
     max_files: int = MAX_FILES,
     ignore_patterns: tuple[str, ...] | list[str] = (),
     quiet: bool = False,
+    skip_large_file_list: Callable[[int], bool] | None = None,
 ) -> tuple[int, int, bool]:
     """Prüft alle überwachten Ordner nacheinander."""
     total_files = 0
@@ -2236,6 +2286,7 @@ def run_file_checks(
             max_files=max_files,
             ignore_patterns=ignore_patterns,
             quiet=quiet,
+            skip_large_file_list=skip_large_file_list,
         )
         total_files += files_count
         total_changes += changes_count
@@ -2689,6 +2740,24 @@ def print_page_footer(actions: str) -> None:
     print(style(tr("  Wechseln: [1-6] · [←/→] vorherige/nächste Seite · [M] Menü · [0] Ende", "  Switch: [1-6] · [←/→] prev/next page · [M] Menu · [0] Exit"), DIM))
 
 
+def prompt_skip_file_list(changes: int) -> bool:
+    print()
+    print(
+        style(
+            tr(
+                f"  Viele Änderungen erkannt ({changes}).",
+                f"  Many changes detected ({changes}).",
+            ),
+            GOLD,
+        )
+    )
+    print(
+        f"  {style('[S]', CYAN)} {tr('Sweep: Dateiliste überspringen', 'Sweep: skip file list')}   "
+        f"{style('[Enter]', GREEN)} {tr('Dateiliste anzeigen', 'Show file list')}"
+    )
+    return read_key() == "s"
+
+
 def prompt_device_alias(current_devices: dict[str, dict[str, str]]) -> None:
     """Ermöglicht das Vergeben eigener Spitznamen für bekannte/aktive Geräte."""
     known = load_devices()
@@ -2834,6 +2903,7 @@ def files_screen(state: dict) -> str:
             reset=reset_next,
             max_files=state["max_files"],
             ignore_patterns=state["ignore_patterns"],
+            skip_large_file_list=prompt_skip_file_list,
         )
         reset_next = False
 
@@ -2879,6 +2949,7 @@ def full_check_screen(state: dict) -> str:
             state["watch_dirs"],
             max_files=state["max_files"],
             ignore_patterns=state["ignore_patterns"],
+            skip_large_file_list=prompt_skip_file_list,
         )
 
         ping_val = tr("EIN", "ON") if state["ping_subnet"] else tr("AUS", "OFF")
