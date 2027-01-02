@@ -12,7 +12,13 @@ Ein interaktiver Sicherheits-Wächter auf Python-Basis (ohne externe Abhängigke
 
 ### Schnellinstallation (macOS)
 
-Mit installiertem Homebrew installiert der Befehl Python und Git, klont das Repository und startet Watchman:
+Falls Homebrew noch fehlt, kannst du es zuerst mit dem offiziellen Installer installieren (optional):
+
+```bash
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+```
+
+Danach installiert dieser Befehl Python und Git, klont das Repository und startet Watchman:
 
 ```bash
 brew install python git && git clone https://github.com/DonChubio/Watchman.git && cd Watchman/watchman-feature && python3 watchman.py
