@@ -770,11 +770,17 @@ class WatchmanTestCase(unittest.TestCase):
         (start / "alpha").mkdir(parents=True)
         (start / "beta").mkdir()
         with (
-            mock.patch.object(watchman, "read_key", side_effect=["down", "enter", "a"]),
+            mock.patch.object(watchman, "read_key", side_effect=["down", "right", "a"]),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             selected = watchman.browse_for_folder(start)
         self.assertEqual(selected, (start / "beta").resolve())
+
+    def test_arrow_escape_sequences_support_standard_and_modified_keys(self) -> None:
+        self.assertEqual(watchman.decode_arrow_sequence("[", "A"), "up")
+        self.assertEqual(watchman.decode_arrow_sequence("[", "1;2B"), "down")
+        self.assertEqual(watchman.decode_arrow_sequence("O", "C"), "right")
+        self.assertEqual(watchman.decode_arrow_sequence("O", "D"), "left")
 
     def test_watched_and_protected_folder_add_use_browser(self) -> None:
         watched = self.tmp / "watched"
