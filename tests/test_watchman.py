@@ -30,14 +30,20 @@ class WatchmanTestCase(unittest.TestCase):
             watchman.DEVICES_FILE,
             watchman.BASELINE_FILE,
             watchman.EVENTS_FILE,
+            watchman.INTEGRITY_FILE,
             watchman.read_arp_table,
             watchman._LANG,
             watchman._NOTIFICATIONS_ENABLED,
+            watchman._BASELINE_INTEGRITY_COMPROMISED,
+            watchman._BASELINE_INTEGRITY_WARNING,
         )
         watchman.DB_FILE = self.tmp / "watchman.db"
         watchman.DEVICES_FILE = self.tmp / "known_devices.json"
         watchman.BASELINE_FILE = self.tmp / "file_baseline.json"
         watchman.EVENTS_FILE = self.tmp / "watchman_events.jsonl"
+        watchman.INTEGRITY_FILE = self.tmp / "watchman_integrity.json"
+        watchman._BASELINE_INTEGRITY_COMPROMISED = False
+        watchman._BASELINE_INTEGRITY_WARNING = ""
         watchman._INITIALIZED_DBS.clear()
         watchman._ACTIVE_EVENT_KEYS.clear()
         watchman.set_language("de")
@@ -49,12 +55,17 @@ class WatchmanTestCase(unittest.TestCase):
             watchman.DEVICES_FILE,
             watchman.BASELINE_FILE,
             watchman.EVENTS_FILE,
+            watchman.INTEGRITY_FILE,
             watchman.read_arp_table,
             lang,
             notify,
+            integrity_compromised,
+            integrity_warning,
         ) = self._orig
         watchman.set_language(lang)
         watchman.set_notifications_enabled(notify)
+        watchman._BASELINE_INTEGRITY_COMPROMISED = integrity_compromised
+        watchman._BASELINE_INTEGRITY_WARNING = integrity_warning
         watchman._INITIALIZED_DBS.clear()
         watchman._ACTIVE_EVENT_KEYS.clear()
         self._tmpdir.cleanup()
@@ -689,6 +700,24 @@ class WatchmanTestCase(unittest.TestCase):
             mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
         self.assertEqual(mode.lower(), "wal")
 
+    def test_existing_database_adds_text_snapshot_column(self) -> None:
+        conn = sqlite3.connect(str(watchman.DB_FILE))
+        conn.execute(
+            "CREATE TABLE file_baselines (folder TEXT NOT NULL, rel_path TEXT NOT NULL, "
+            "sha256 TEXT NOT NULL, size INTEGER NOT NULL DEFAULT -1, mtime_ns INTEGER NOT NULL DEFAULT -1, "
+            "PRIMARY KEY (folder, rel_path))"
+        )
+        conn.commit()
+        conn.close()
+        watchman._INITIALIZED_DBS.clear()
+
+        with watchman._db_session() as migrated:
+            columns = {
+                row["name"] for row in migrated.execute("PRAGMA table_info(file_baselines)").fetchall()
+            }
+
+        self.assertIn("text_snapshot", columns)
+
     def test_database_sessions_close_and_errors_propagate(self) -> None:
         with watchman._db_session() as conn:
             conn.execute("SELECT 1")
@@ -866,6 +895,17 @@ class WatchmanTestCase(unittest.TestCase):
         self.assertEqual(set(entries), {"a.txt"})
         self.assertTrue(truncated)
 
+    def test_default_file_limit_includes_more_than_500_files(self) -> None:
+        folder = self.tmp / "default-limit"
+        folder.mkdir()
+        for index in range(501):
+            (folder / f"file-{index}.txt").write_text("x")
+
+        entries, truncated, _ = watchman.scan_folder(folder)
+
+        self.assertEqual(len(entries), 501)
+        self.assertFalse(truncated)
+
     def test_incomplete_file_scan_preserves_baseline(self) -> None:
         folder = self.tmp / "incomplete"
         folder.mkdir()
@@ -888,6 +928,104 @@ class WatchmanTestCase(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(watchman.run_file_check(fresh, max_files=1), (1, 0, True))
         self.assertIsNone(watchman.load_folder_baseline(str(fresh.resolve())))
+
+    def test_unreadable_file_preserves_baseline_and_last_complete_scan(self) -> None:
+        folder = self.tmp / "unreadable"
+        folder.mkdir()
+        unreadable = folder / "unreadable.txt"
+        unreadable.write_text("before")
+        (folder / "readable.txt").write_text("steady")
+        folder_key = str(folder.resolve())
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(watchman.run_file_check(folder), (2, 0, False))
+        baseline_before = watchman.load_folder_baseline(folder_key)
+        status_before = watchman.load_file_scan_status(folder_key)
+        unreadable.write_text("changed")
+        future = time.time() + 10
+        os.utime(unreadable, (future, future))
+        real_hash_file = watchman.hash_file
+
+        def fail_one_file(path: Path, capture_text_snapshot: bool = False):
+            if path.name == "unreadable.txt":
+                return None, None
+            return real_hash_file(path, capture_text_snapshot)
+
+        with (
+            mock.patch.object(watchman, "hash_file", side_effect=fail_one_file),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(watchman.run_file_check(folder), (1, 0, True))
+
+        status_after = watchman.load_file_scan_status(folder_key)
+        self.assertEqual(watchman.load_folder_baseline(folder_key), baseline_before)
+        self.assertEqual(status_after["last_success_at"], status_before["last_success_at"])
+        self.assertEqual(status_after["unreadable"], 1)
+        self.assertIn("unvollständig", output.getvalue())
+
+    def test_text_snapshots_are_opt_in_and_diff_is_displayed(self) -> None:
+        folder = self.tmp / "text-diffs"
+        folder.mkdir()
+        text_file = folder / "notes.txt"
+        text_file.write_text("first line\n")
+        large_file = folder / "large.txt"
+        large_file.write_text("x" * (watchman.MAX_TEXT_SNAPSHOT_BYTES + 1))
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(watchman.run_file_check(folder), (2, 0, False))
+        folder_key = str(folder.resolve())
+        self.assertNotIn("text_snapshot", watchman.load_folder_baseline(folder_key)["notes.txt"])
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(watchman.run_file_check(folder, show_text_diffs=True), (2, 0, False))
+        baseline = watchman.load_folder_baseline(folder_key)
+        self.assertEqual(baseline["notes.txt"]["text_snapshot"], "first line\n")
+        self.assertNotIn("text_snapshot", baseline["large.txt"])
+
+        text_file.write_text("second line\n")
+        future = time.time() + 10
+        os.utime(text_file, (future, future))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(watchman.run_file_check(folder, show_text_diffs=True), (2, 1, False))
+        self.assertIn("-first line", output.getvalue())
+        self.assertIn("+second line", output.getvalue())
+
+    def test_integrity_seal_detects_baseline_changes_and_can_be_reaccepted(self) -> None:
+        folder = self.tmp / "sealed"
+        folder.mkdir()
+        path = folder / "tracked.txt"
+        path.write_text("original")
+        folder_key = str(folder.resolve())
+        entries, _, _ = watchman.scan_folder(folder)
+        watchman.save_folder_baseline(folder_key, entries)
+
+        with watchman._db_session() as conn:
+            conn.execute(
+                "UPDATE file_baselines SET sha256 = ? WHERE folder = ? AND rel_path = ?",
+                ("0" * 64, folder_key, "tracked.txt"),
+            )
+        issues = watchman.verify_baseline_integrity(db_was_present=True)
+        self.assertTrue(issues)
+        self.assertTrue(watchman._BASELINE_INTEGRITY_COMPROMISED)
+        self.assertIn("integrität", watchman._BASELINE_INTEGRITY_WARNING.lower())
+
+        watchman.update_baseline_integrity_seal(accept_current=True)
+        self.assertEqual(watchman.verify_baseline_integrity(db_was_present=True), [])
+
+    def test_integrity_seal_warns_when_database_disappears(self) -> None:
+        folder = self.tmp / "sealed-missing-db"
+        folder.mkdir()
+        (folder / "tracked.txt").write_text("original")
+        entries, _, _ = watchman.scan_folder(folder)
+        watchman.save_folder_baseline(str(folder.resolve()), entries)
+        self.assertTrue(watchman.INTEGRITY_FILE.exists())
+
+        watchman.DB_FILE.unlink()
+        watchman._INITIALIZED_DBS.clear()
+        issues = watchman.verify_baseline_integrity(db_was_present=False)
+
+        self.assertTrue(any("fehlte" in issue for issue in issues))
+        self.assertTrue(watchman._BASELINE_INTEGRITY_COMPROMISED)
 
     def test_network_alerts_persist_and_aliases_survive_reset(self) -> None:
         watchman.read_arp_table = lambda: {"aa:bb:cc:dd:ee:01": {"ip": "192.168.1.1", "hostname": "fritz.box"}}
