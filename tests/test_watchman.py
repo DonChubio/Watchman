@@ -765,6 +765,66 @@ class WatchmanTestCase(unittest.TestCase):
         file_events = watchman.load_history_events(kind="files")
         self.assertEqual(sum(event["level"] == "warn" for event in file_events), watchman.FILE_LIST_SKIP_THRESHOLD)
 
+    def test_folder_browser_navigates_to_selected_directory(self) -> None:
+        start = self.tmp / "browse"
+        (start / "alpha").mkdir(parents=True)
+        (start / "beta").mkdir()
+        with (
+            mock.patch.object(watchman, "read_key", side_effect=["down", "enter", "a"]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            selected = watchman.browse_for_folder(start)
+        self.assertEqual(selected, (start / "beta").resolve())
+
+    def test_watched_and_protected_folder_add_use_browser(self) -> None:
+        watched = self.tmp / "watched"
+        protected = self.tmp / "protected"
+        watched.mkdir()
+        protected.mkdir()
+        state = {"watch_dirs": [watched]}
+        with (
+            mock.patch.object(watchman, "browse_for_folder", return_value=protected) as browser,
+            mock.patch.object(watchman, "read_key", side_effect=["+", "enter"]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            watchman.prompt_watch_dirs(state)
+        self.assertIn(protected, state["watch_dirs"])
+        browser.assert_called_once_with(nav_page="files")
+
+        with (
+            mock.patch.object(watchman, "browse_for_folder", return_value=watched) as browser,
+            mock.patch.object(watchman, "read_key", side_effect=["+", "enter"]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            watchman.prompt_protected_dirs(state)
+        self.assertEqual(state["protected_dirs"], [watched])
+        browser.assert_called_once_with(nav_page="settings")
+
+    def test_folder_scan_reports_progress_for_each_scanned_file(self) -> None:
+        folder = self.tmp / "progress"
+        folder.mkdir()
+        (folder / "a.txt").write_text("a")
+        (folder / "b.txt").write_text("b")
+        progress: list[int] = []
+        watchman.scan_folder(folder, progress_callback=progress.append)
+        self.assertEqual(progress, [1, 2])
+
+    def test_file_scan_animation_starts_only_after_a_delay(self) -> None:
+        class TtyBuffer(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        output = TtyBuffer()
+        with (
+            mock.patch.object(watchman.sys, "stdout", output),
+            mock.patch.object(watchman.time, "monotonic", side_effect=[0.0, 0.1, 0.5]),
+        ):
+            progress = watchman.make_file_scan_progress()
+            progress(1)
+            self.assertEqual(output.getvalue(), "")
+            progress(2)
+        self.assertIn("Dateisuche läuft · 2", output.getvalue())
+
     def test_file_limit_only_truncates_when_more_files_exist(self) -> None:
         folder = self.tmp / "limited"
         folder.mkdir()
