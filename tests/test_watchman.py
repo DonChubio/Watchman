@@ -870,16 +870,18 @@ class WatchmanTestCase(unittest.TestCase):
 
     def test_linux_autostart_creates_and_removes_user_service(self) -> None:
         service = self.tmp / "systemd" / "watchman.service"
+        expected_command = (
+            f"ExecStart={watchman.quote_systemd_argument(str(Path(watchman.sys.executable).resolve()))} "
+            f"{watchman.quote_systemd_argument(str((self.tmp / 'watchman.py').resolve()))} --watch 42"
+        )
         with (
             mock.patch.object(watchman.sys, "platform", "linux"),
-            mock.patch.object(watchman.sys, "executable", "/usr/bin/python3"),
             mock.patch.object(watchman, "BASE_DIR", self.tmp),
             mock.patch.object(watchman, "autostart_config_path", return_value=service),
             mock.patch.object(watchman.subprocess, "run") as run,
         ):
             result = watchman.manage_autostart("install", 42)
-            self.assertIn("ExecStart=\"/usr/bin/python3\"", service.read_text())
-            self.assertIn("--watch 42", service.read_text())
+            self.assertIn(expected_command, service.read_text())
             self.assertEqual(run.call_count, 2)
             run.return_value = mock.Mock(returncode=0, stderr="", stdout="")
             self.assertIn("entfernt", watchman.manage_autostart("remove"))
@@ -893,6 +895,7 @@ class WatchmanTestCase(unittest.TestCase):
         with (
             mock.patch.object(watchman.sys, "platform", "darwin"),
             mock.patch.object(watchman.sys, "executable", "/usr/bin/python3"),
+            mock.patch.object(watchman.os, "getuid", return_value=501, create=True),
             mock.patch.object(watchman, "BASE_DIR", self.tmp),
             mock.patch.object(watchman, "autostart_config_path", return_value=agent),
             mock.patch.object(
