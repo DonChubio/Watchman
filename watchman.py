@@ -18,6 +18,7 @@ import argparse
 import concurrent.futures
 import contextlib
 import csv
+import difflib
 import fnmatch
 import hashlib
 import io
@@ -49,6 +50,7 @@ DB_FILE = BASE_DIR / "watchman.db"
 DEVICES_FILE = BASE_DIR / "known_devices.json"
 BASELINE_FILE = BASE_DIR / "file_baseline.json"
 EVENTS_FILE = BASE_DIR / "watchman_events.jsonl"
+INTEGRITY_FILE = BASE_DIR / "watchman_integrity.json"
 
 IGNORE_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv"}
 IGNORE_FILES = {
@@ -60,8 +62,11 @@ IGNORE_FILES = {
     DEVICES_FILE.name,
     BASELINE_FILE.name,
     EVENTS_FILE.name,
+    INTEGRITY_FILE.name,
 }
-MAX_FILES = 500
+MAX_FILES = 1_000_000
+MAX_TEXT_SNAPSHOT_BYTES = 16_384
+MAX_TEXT_DIFF_LINES = 12
 MAX_EVENTS = 500
 MAX_NETWORK_SCANS = 5_000
 MAX_PING_SWEEP_HOSTS = 254
@@ -99,6 +104,8 @@ _ACTIVE_EVENT_KEYS: set[str] = set()
 # Sprache (de / en)
 _LANG = "de"
 _NOTIFICATIONS_ENABLED = False
+_BASELINE_INTEGRITY_COMPROMISED = False
+_BASELINE_INTEGRITY_WARNING = ""
 
 
 def set_language(lang: str) -> None:
@@ -401,7 +408,16 @@ def _open_db() -> sqlite3.Connection:
                     sha256 TEXT NOT NULL,
                     size INTEGER NOT NULL DEFAULT -1,
                     mtime_ns INTEGER NOT NULL DEFAULT -1,
+                    text_snapshot TEXT,
                     PRIMARY KEY (folder, rel_path)
+                );
+                CREATE TABLE IF NOT EXISTS file_scan_status (
+                    folder TEXT PRIMARY KEY,
+                    last_attempt_at TEXT NOT NULL,
+                    last_success_at TEXT,
+                    files_scanned INTEGER NOT NULL DEFAULT 0,
+                    unreadable INTEGER NOT NULL DEFAULT 0,
+                    limit_reached INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -427,6 +443,11 @@ def _open_db() -> sqlite3.Connection:
                 );
                 """
             )
+            baseline_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(file_baselines)").fetchall()
+            }
+            if "text_snapshot" not in baseline_columns:
+                conn.execute("ALTER TABLE file_baselines ADD COLUMN text_snapshot TEXT")
             _migrate_legacy_json(conn)
             _INITIALIZED_DBS.add(DB_FILE)
     except Exception:
@@ -567,17 +588,20 @@ def load_folder_baseline(folder_key: str) -> dict[str, dict[str, int | str]] | N
         if tracked is None:
             return None
         rows = conn.execute(
-            "SELECT rel_path, sha256, size, mtime_ns FROM file_baselines WHERE folder = ?",
+            "SELECT rel_path, sha256, size, mtime_ns, text_snapshot FROM file_baselines WHERE folder = ?",
             (folder_key,),
         ).fetchall()
-    return {
-        row["rel_path"]: {
+    result: dict[str, dict[str, int | str]] = {}
+    for row in rows:
+        entry: dict[str, int | str] = {
             "sha256": row["sha256"],
             "size": int(row["size"]),
             "mtime_ns": int(row["mtime_ns"]),
         }
-        for row in rows
-    }
+        if row["text_snapshot"] is not None:
+            entry["text_snapshot"] = row["text_snapshot"]
+        result[row["rel_path"]] = entry
+    return result
 
 
 def save_folder_baseline(folder_key: str, entries: dict[str, dict[str, int | str]]) -> None:
@@ -590,14 +614,210 @@ def save_folder_baseline(folder_key: str, entries: dict[str, dict[str, int | str
         )
         conn.execute("DELETE FROM file_baselines WHERE folder = ?", (folder_key,))
         rows = [
-            (folder_key, rel_path, str(meta["sha256"]), int(meta["size"]), int(meta["mtime_ns"]))
+            (
+                folder_key,
+                rel_path,
+                str(meta["sha256"]),
+                int(meta["size"]),
+                int(meta["mtime_ns"]),
+                meta.get("text_snapshot"),
+            )
             for rel_path, meta in entries.items()
         ]
         if rows:
             conn.executemany(
-                "INSERT INTO file_baselines (folder, rel_path, sha256, size, mtime_ns) VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO file_baselines (folder, rel_path, sha256, size, mtime_ns, text_snapshot) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
                 rows,
             )
+    update_baseline_integrity_seal()
+
+
+def update_folder_text_snapshots(
+    folder_key: str,
+    entries: dict[str, dict[str, int | str]],
+) -> None:
+    with _db_session() as conn:
+        for rel_path, meta in entries.items():
+            snapshot = meta.get("text_snapshot")
+            if isinstance(snapshot, str):
+                conn.execute(
+                    "UPDATE file_baselines SET text_snapshot = ? "
+                    "WHERE folder = ? AND rel_path = ? AND sha256 = ?",
+                    (snapshot, folder_key, rel_path, str(meta["sha256"])),
+                )
+    update_baseline_integrity_seal()
+
+
+def compute_baseline_digest(conn: sqlite3.Connection) -> str:
+    folders = conn.execute(
+        "SELECT folder, updated_at FROM baseline_folders ORDER BY folder"
+    ).fetchall()
+    files = conn.execute(
+        "SELECT folder, rel_path, sha256, size, mtime_ns, text_snapshot "
+        "FROM file_baselines ORDER BY folder, rel_path"
+    ).fetchall()
+    payload = {
+        "folders": [tuple(row) for row in folders],
+        "files": [tuple(row) for row in files],
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def update_baseline_integrity_seal(accept_current: bool = False) -> bool:
+    global _BASELINE_INTEGRITY_COMPROMISED, _BASELINE_INTEGRITY_WARNING
+    if _BASELINE_INTEGRITY_COMPROMISED and not accept_current:
+        return False
+    with _db_session() as conn:
+        digest = compute_baseline_digest(conn)
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+            ("baseline_integrity_digest", json.dumps(digest)),
+        )
+    save_json(INTEGRITY_FILE, {"version": 1, "baseline_digest": digest})
+    if accept_current:
+        _BASELINE_INTEGRITY_COMPROMISED = False
+        _BASELINE_INTEGRITY_WARNING = ""
+    return True
+
+
+def verify_baseline_integrity(db_was_present: bool) -> list[str]:
+    global _BASELINE_INTEGRITY_COMPROMISED, _BASELINE_INTEGRITY_WARNING
+    issues: list[str] = []
+    sidecar_exists = INTEGRITY_FILE.exists()
+    sidecar_digest: str | None = None
+    sidecar_error = ""
+    if sidecar_exists:
+        try:
+            sidecar = json.loads(INTEGRITY_FILE.read_text(encoding="utf-8"))
+            if (
+                isinstance(sidecar, dict)
+                and sidecar.get("version") == 1
+                and isinstance(sidecar.get("baseline_digest"), str)
+                and len(sidecar["baseline_digest"]) == 64
+                and all(char in "0123456789abcdef" for char in sidecar["baseline_digest"])
+            ):
+                sidecar_digest = sidecar["baseline_digest"]
+            else:
+                sidecar_error = tr(
+                    "Integritätsdatei hat ein ungültiges Format.",
+                    "Integrity sidecar has an invalid format.",
+                )
+        except (OSError, json.JSONDecodeError) as error:
+            sidecar_error = tr(
+                f"Integritätsdatei kann nicht gelesen werden: {error}",
+                f"Integrity sidecar cannot be read: {error}",
+            )
+
+    try:
+        with _db_session() as conn:
+            actual_digest = compute_baseline_digest(conn)
+            marker_row = conn.execute(
+                "SELECT value FROM settings WHERE key = 'baseline_integrity_digest'"
+            ).fetchone()
+        try:
+            marker_digest = json.loads(marker_row["value"]) if marker_row else None
+        except json.JSONDecodeError:
+            marker_digest = None
+            issues.append(
+                tr(
+                    "Integritätsmarker in der Watchman-Datenbank hat ein ungültiges Format.",
+                    "Watchman database integrity marker has an invalid format.",
+                )
+            )
+    except (sqlite3.DatabaseError, OSError) as error:
+        issues.append(
+            tr(
+                f"Watchman-Datenbank kann nicht überprüft werden: {error}",
+                f"Watchman database cannot be verified: {error}",
+            )
+        )
+        marker_digest = None
+        actual_digest = None
+
+    if not db_was_present and sidecar_exists:
+        issues.append(
+            tr(
+                "Watchman-Datenbank fehlte, obwohl die Integritätsdatei noch vorhanden war.",
+                "Watchman database was missing while its integrity sidecar still existed.",
+            )
+        )
+    elif sidecar_error:
+        issues.append(sidecar_error)
+    elif not issues and marker_digest is None and sidecar_digest is None:
+        _BASELINE_INTEGRITY_COMPROMISED = False
+        update_baseline_integrity_seal()
+    elif not isinstance(marker_digest, str) or sidecar_digest is None:
+        issues.append(
+            tr(
+                "Integritätsmarker in der Datenbank oder Integritätsdatei fehlt.",
+                "Watchman database marker or integrity sidecar is missing.",
+            )
+        )
+    elif actual_digest != marker_digest or marker_digest != sidecar_digest:
+        issues.append(
+            tr(
+                "Datei-Baselines oder Datenbankzustand weichen vom gespeicherten Integritätssiegel ab.",
+                "File baselines or database state differ from the saved integrity seal.",
+            )
+        )
+
+    if issues:
+        _BASELINE_INTEGRITY_COMPROMISED = True
+        _BASELINE_INTEGRITY_WARNING = issues[0]
+    else:
+        _BASELINE_INTEGRITY_COMPROMISED = False
+        _BASELINE_INTEGRITY_WARNING = ""
+    return issues
+
+
+def record_file_scan_status(
+    folder_key: str,
+    files_scanned: int,
+    unreadable: int,
+    limit_reached: bool,
+    complete: bool,
+) -> dict[str, str | int | None]:
+    attempted_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with _db_session() as conn:
+        previous = conn.execute(
+            "SELECT last_success_at FROM file_scan_status WHERE folder = ?",
+            (folder_key,),
+        ).fetchone()
+        last_success = attempted_at if complete else (
+            previous["last_success_at"] if previous is not None else None
+        )
+        conn.execute(
+            "INSERT INTO file_scan_status "
+            "(folder, last_attempt_at, last_success_at, files_scanned, unreadable, limit_reached) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(folder) DO UPDATE SET "
+            "last_attempt_at=excluded.last_attempt_at, "
+            "last_success_at=excluded.last_success_at, "
+            "files_scanned=excluded.files_scanned, unreadable=excluded.unreadable, "
+            "limit_reached=excluded.limit_reached",
+            (folder_key, attempted_at, last_success, files_scanned, unreadable, int(limit_reached)),
+        )
+    return {
+        "last_attempt_at": attempted_at,
+        "last_success_at": last_success,
+        "files_scanned": files_scanned,
+        "unreadable": unreadable,
+        "limit_reached": int(limit_reached),
+    }
+
+
+def load_file_scan_status(folder_key: str) -> dict[str, str | int | None] | None:
+    with _db_session() as conn:
+        row = conn.execute(
+            "SELECT last_attempt_at, last_success_at, files_scanned, unreadable, limit_reached "
+            "FROM file_scan_status WHERE folder = ?",
+            (folder_key,),
+        ).fetchone()
+    if row is None:
+        return None
+    return dict(row)
 
 
 def load_settings() -> dict[str, object]:
@@ -626,6 +846,7 @@ def save_settings(state: dict) -> None:
         "ignore_patterns": list(state.get("ignore_patterns", [])),
         "max_files": int(state.get("max_files", MAX_FILES)),
         "notifications": bool(state.get("notifications", False)),
+        "text_diffs": bool(state.get("text_diffs", False)),
     }
     with _db_session() as conn:
         conn.executemany(
@@ -2023,15 +2244,34 @@ def _matches_ignore_pattern(name: str, rel: str, patterns: tuple[str, ...] | lis
     return False
 
 
-def sha256_file(path: Path) -> str | None:
+def hash_file(path: Path, capture_text_snapshot: bool = False) -> tuple[str | None, str | None]:
     digest = hashlib.sha256()
+    snapshot_bytes = bytearray() if capture_text_snapshot else None
+    total_read = 0
     try:
         with path.open("rb") as file:
             for chunk in iter(lambda: file.read(65536), b""):
                 digest.update(chunk)
+                total_read += len(chunk)
+                if snapshot_bytes is not None and len(snapshot_bytes) < MAX_TEXT_SNAPSHOT_BYTES:
+                    remaining = MAX_TEXT_SNAPSHOT_BYTES - len(snapshot_bytes)
+                    snapshot_bytes.extend(chunk[:remaining])
     except OSError:
-        return None
-    return digest.hexdigest()
+        return None, None
+
+    text_snapshot = None
+    if snapshot_bytes is not None and total_read <= MAX_TEXT_SNAPSHOT_BYTES and b"\x00" not in snapshot_bytes:
+        try:
+            decoded = snapshot_bytes.decode("utf-8")
+            if all(char.isprintable() or char in "\t\r\n" for char in decoded):
+                text_snapshot = decoded
+        except UnicodeDecodeError:
+            pass
+    return digest.hexdigest(), text_snapshot
+
+
+def sha256_file(path: Path) -> str | None:
+    return hash_file(path)[0]
 
 
 def scan_folder(
@@ -2040,6 +2280,7 @@ def scan_folder(
     max_files: int = MAX_FILES,
     ignore_patterns: tuple[str, ...] | list[str] = (),
     progress_callback: Callable[[int], None] | None = None,
+    capture_text_snapshots: bool = False,
 ) -> tuple[dict[str, dict[str, int | str]], bool, dict[str, float | int]]:
     """Scannt einen Ordner; überspringt SHA-256, wenn Größe & mtime_ns unverändert sind."""
     if max_files < 1:
@@ -2051,8 +2292,13 @@ def scan_folder(
     hashed = 0
     cached = 0
     ignored = 0
+    unreadable = 0
 
-    for root, dirs, files in os.walk(folder):
+    def on_walk_error(_error: OSError) -> None:
+        nonlocal unreadable
+        unreadable += 1
+
+    for root, dirs, files in os.walk(folder, onerror=on_walk_error):
         dirs[:] = sorted(d for d in dirs if d not in IGNORE_DIRS)
         root_path = Path(root)
         for name in sorted(files):
@@ -2066,6 +2312,7 @@ def scan_folder(
             try:
                 stat = full_path.stat(follow_symlinks=False)
             except OSError:
+                unreadable += 1
                 continue
             if not full_path.is_file() or full_path.is_symlink():
                 continue
@@ -2073,37 +2320,66 @@ def scan_folder(
             if len(entries) >= max_files:
                 truncated = True
                 elapsed_ms = (time.perf_counter() - started) * 1000.0
-                return entries, truncated, {"hashed": hashed, "cached": cached, "ignored": ignored, "elapsed_ms": elapsed_ms}
+                return entries, truncated, {
+                    "hashed": hashed,
+                    "cached": cached,
+                    "ignored": ignored,
+                    "unreadable": unreadable,
+                    "elapsed_ms": elapsed_ms,
+                }
 
             prev_entry = previous.get(rel) if previous else None
+            needs_snapshot = (
+                capture_text_snapshots
+                and stat.st_size <= MAX_TEXT_SNAPSHOT_BYTES
+                and not (prev_entry and isinstance(prev_entry.get("text_snapshot"), str))
+            )
             if (
                 prev_entry is not None
                 and prev_entry["size"] == stat.st_size
                 and prev_entry["mtime_ns"] == stat.st_mtime_ns
+                and not needs_snapshot
             ):
-                entries[rel] = {
+                entry: dict[str, int | str] = {
                     "sha256": prev_entry["sha256"],
                     "size": stat.st_size,
                     "mtime_ns": stat.st_mtime_ns,
                 }
+                if isinstance(prev_entry.get("text_snapshot"), str):
+                    entry["text_snapshot"] = prev_entry["text_snapshot"]
+                entries[rel] = entry
                 cached += 1
                 if progress_callback is not None:
                     progress_callback(len(entries))
             else:
-                digest = sha256_file(full_path)
+                digest, text_snapshot = hash_file(
+                    full_path,
+                    capture_text_snapshot=capture_text_snapshots
+                    and stat.st_size <= MAX_TEXT_SNAPSHOT_BYTES,
+                )
                 if digest is None:
+                    unreadable += 1
                     continue
-                entries[rel] = {
+                entry = {
                     "sha256": digest,
                     "size": stat.st_size,
                     "mtime_ns": stat.st_mtime_ns,
                 }
+                if text_snapshot is not None:
+                    entry["text_snapshot"] = text_snapshot
+                entries[rel] = entry
                 hashed += 1
                 if progress_callback is not None:
                     progress_callback(len(entries))
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
-    return entries, truncated, {"hashed": hashed, "cached": cached, "ignored": ignored, "elapsed_ms": elapsed_ms}
+    return entries, truncated, {
+        "hashed": hashed,
+        "cached": cached,
+        "ignored": ignored,
+        "unreadable": unreadable,
+        "elapsed_ms": elapsed_ms,
+    }
 
 
 def play_file_list_sweep(skipped_count: int) -> None:
@@ -2163,6 +2439,78 @@ def make_file_scan_progress() -> Callable[[int], None]:
     return update
 
 
+def format_file_change_details(
+    meta: dict[str, int | str],
+    path: Path,
+    previous: dict[str, int | str] | None = None,
+) -> str:
+    def format_size(value: int) -> str:
+        if value < 0:
+            return tr("unbekannt", "unknown")
+        if value < 1024:
+            return f"{value} B"
+        if value < 1024 * 1024:
+            return f"{value / 1024:.1f} KiB"
+        return f"{value / (1024 * 1024):.1f} MiB"
+
+    size = int(meta.get("size", -1))
+    old_size = int(previous.get("size", -1)) if previous else size
+    size_label = (
+        f"{format_size(old_size)} -> {format_size(size)}"
+        if previous is not None and old_size != size
+        else format_size(size)
+    )
+
+    mtime_ns = int(meta.get("mtime_ns", -1))
+    old_mtime_ns = int(previous.get("mtime_ns", -1)) if previous else mtime_ns
+    date_fmt = "%d.%m.%Y %H:%M:%S" if _LANG == "de" else "%Y-%m-%d %H:%M:%S"
+
+    def format_time(value: int) -> str:
+        if value < 0:
+            return tr("unbekannt", "unknown")
+        return datetime.fromtimestamp(value / 1_000_000_000).strftime(date_fmt)
+
+    mtime_label = (
+        f"{format_time(old_mtime_ns)} -> {format_time(mtime_ns)}"
+        if previous is not None and old_mtime_ns != mtime_ns
+        else format_time(mtime_ns)
+    )
+
+    labels = [tr("ausführbar", "executable")] if path.suffix.lower() in {
+        ".app", ".command", ".dylib", ".exe", ".js", ".py", ".sh", ".so",
+    } or os.access(path, os.X_OK) else []
+    path_parts = {part.lower() for part in path.parts}
+    if path_parts.intersection({"launchagents", "launchdaemons", "startup", "autostart"}):
+        labels.append(tr("Autostart-Pfad", "startup path"))
+    tags = f" · [{' · '.join(labels)}]" if labels else ""
+    return tr(f"Größe {size_label} · geändert {mtime_label}", f"size {size_label} · modified {mtime_label}") + tags
+
+
+def print_text_diff(previous: dict[str, int | str], current: dict[str, int | str], path: str) -> None:
+    old_text = previous.get("text_snapshot")
+    new_text = current.get("text_snapshot")
+    if not isinstance(old_text, str) or not isinstance(new_text, str):
+        print(style(f"    {tr('Text-Diff nicht verfügbar (Snapshot fehlt oder Datei nicht als UTF-8-Text erkannt).', 'Text diff unavailable (snapshot missing or file is not recognized as UTF-8 text).')}", DIM))
+        return
+    lines = list(
+        difflib.unified_diff(
+            old_text.splitlines(),
+            new_text.splitlines(),
+            fromfile=f"{path} (previous)",
+            tofile=f"{path} (current)",
+            n=2,
+            lineterm="",
+        )
+    )
+    if not lines:
+        return
+    if len(lines) > MAX_TEXT_DIFF_LINES:
+        lines = lines[: MAX_TEXT_DIFF_LINES - 1]
+        lines.append("...")
+    for line in lines:
+        print(f"    {line}")
+
+
 def run_file_check(
     folder: Path,
     reset: bool = False,
@@ -2171,6 +2519,7 @@ def run_file_check(
     quiet: bool = False,
     skip_large_file_list: Callable[[int], bool] | None = None,
     scan_progress: Callable[[int], None] | None = None,
+    show_text_diffs: bool = False,
 ) -> tuple[int, int, bool]:
     """Führt den Datei-Check aus. Rückgabe: (geprüfte Dateien, Änderungen gesamt)."""
     if not quiet:
@@ -2182,6 +2531,17 @@ def run_file_check(
 
     if not folder.exists() or not folder.is_dir():
         print(style(tr(f"  Fehler: Ordner '{folder}' existiert nicht.", f"  Error: Folder '{folder}' does not exist.") + "\n", RED))
+        folder_key = str(folder.resolve())
+        scan_status = record_file_scan_status(folder_key, 0, 1, False, False)
+        record_event(
+            "files",
+            "warn",
+            tr(
+                f"Überwachter Ordner nicht verfügbar ({folder}): letzter vollständiger Scan {scan_status['last_success_at'] or 'nie'}",
+                f"Watched folder unavailable ({folder}): last complete scan {scan_status['last_success_at'] or 'never'}",
+            ),
+            event_key=f"file:scan-incomplete:{folder_key}:missing",
+        )
         return (0, 0, True)
 
     folder_key = str(folder.resolve())
@@ -2194,13 +2554,37 @@ def run_file_check(
             max_files=max_files,
             ignore_patterns=ignore_patterns,
             progress_callback=scan_progress,
+            capture_text_snapshots=show_text_diffs,
         )
     finally:
         if scan_progress is not None and sys.stdout.isatty():
             sys.stdout.write("\r\033[2K")
             sys.stdout.flush()
+    unreadable = int(stats["unreadable"])
+    incomplete = truncated or unreadable > 0
+    scan_status = record_file_scan_status(
+        folder_key,
+        len(current),
+        unreadable,
+        truncated,
+        not incomplete,
+    )
     if truncated:
         print(style(tr(f"  Hinweis: Begrenzt auf die ersten {max_files} Dateien.", f"  Note: Limited to the first {max_files} files."), GOLD))
+    if unreadable:
+        print(style(tr(f"  Hinweis: {unreadable} Datei(en) oder Ordner konnten nicht gelesen werden.", f"  Note: {unreadable} file(s) or folders could not be read."), GOLD))
+    if not quiet:
+        status_label = tr("vollständig", "complete") if not incomplete else tr("unvollständig", "incomplete")
+        previous_success = scan_status["last_success_at"] or tr("nie", "never")
+        print(
+            style(
+                tr(
+                    f"  Abdeckung: {status_label} · {len(current)} erfasst · letzter vollständiger Scan {previous_success}",
+                    f"  Coverage: {status_label} · {len(current)} tracked · last complete scan {previous_success}",
+                ),
+                DIM if not incomplete else GOLD,
+            )
+        )
 
     ignored_note = (
         f" · {stats['ignored']} {tr('ignoriert', 'ignored')}" if stats["ignored"] else ""
@@ -2216,7 +2600,17 @@ def run_file_check(
             )
         )
 
-    if truncated:
+    if incomplete:
+        reason = f"{int(truncated)}:{unreadable}"
+        record_event(
+            "files",
+            "warn",
+            tr(
+                f"Datei-Scan unvollständig ({folder.name}: {len(current)} erfasst, {unreadable} unlesbar, Limit erreicht: {'ja' if truncated else 'nein'})",
+                f"Incomplete file scan ({folder.name}: {len(current)} tracked, {unreadable} unreadable, limit reached: {'yes' if truncated else 'no'})",
+            ),
+            event_key=f"file:scan-incomplete:{folder_key}:{reason}",
+        )
         print(
             style(
                 tr(
@@ -2245,6 +2639,8 @@ def run_file_check(
     added = sorted(path for path in current if path not in previous)
     deleted = sorted(path for path in previous if path not in current)
     changes = len(modified) + len(added) + len(deleted)
+    if show_text_diffs:
+        update_folder_text_snapshots(folder_key, current)
     skip_details = False
     if not quiet and skip_large_file_list is not None and changes >= FILE_LIST_SKIP_THRESHOLD:
         skip_details = skip_large_file_list(changes)
@@ -2276,7 +2672,12 @@ def run_file_check(
             play_file_list_sweep(changes)
         for path in modified:
             if not skip_details:
-                print(f"  {style('┃', RED)} {style(tr('[GEÄNDERT!]', '[MODIFIED!]'), RED)} {path}")
+                print(
+                    f"  {style('┃', RED)} {style(tr('[GEÄNDERT!]', '[MODIFIED!]'), RED)} {path} "
+                    f"· {format_file_change_details(current[path], folder / path, previous[path])}"
+                )
+                if show_text_diffs:
+                    print_text_diff(previous[path], current[path], path)
             record_event(
                 "files",
                 "alert",
@@ -2285,7 +2686,10 @@ def run_file_check(
             )
         for path in added:
             if not skip_details:
-                print(f"  {style('┃', GOLD)} {style(tr('[NEU]      ', '[NEW]      '), GOLD)} {path}")
+                print(
+                    f"  {style('┃', GOLD)} {style(tr('[NEU]      ', '[NEW]      '), GOLD)} {path} "
+                    f"· {format_file_change_details(current[path], folder / path)}"
+                )
             record_event(
                 "files",
                 "warn",
@@ -2294,7 +2698,10 @@ def run_file_check(
             )
         for path in deleted:
             if not skip_details:
-                print(f"  {style('┃', GOLD)} {style(tr('[GELÖSCHT] ', '[DELETED]  '), GOLD)} {path}")
+                print(
+                    f"  {style('┃', GOLD)} {style(tr('[GELÖSCHT] ', '[DELETED]  '), GOLD)} {path} "
+                    f"· {format_file_change_details(previous[path], folder / path)}"
+                )
             record_event(
                 "files",
                 "warn",
@@ -2316,6 +2723,7 @@ def run_file_checks(
     quiet: bool = False,
     skip_large_file_list: Callable[[int], bool] | None = None,
     scan_progress: Callable[[int], None] | None = None,
+    show_text_diffs: bool = False,
 ) -> tuple[int, int, bool]:
     """Prüft alle überwachten Ordner nacheinander."""
     total_files = 0
@@ -2330,6 +2738,7 @@ def run_file_checks(
             quiet=quiet,
             skip_large_file_list=skip_large_file_list,
             scan_progress=scan_progress,
+            show_text_diffs=show_text_diffs,
         )
         total_files += files_count
         total_changes += changes_count
@@ -2825,6 +3234,27 @@ def prompt_max_files(state: dict) -> None:
         wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
 
 
+def prompt_accept_current_integrity() -> None:
+    prompt = tr(
+        "Aktuellen Datenbank- und Baseline-Zustand als vertrauenswürdig markieren? (j/N): ",
+        "Mark the current database and baseline state as trusted? (y/N): ",
+    )
+    try:
+        answer = input(style(prompt, GOLD)).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return
+    accepted = answer in (("j", "ja") if _LANG == "de" else ("y", "yes"))
+    if not accepted:
+        return
+    update_baseline_integrity_seal(accept_current=True)
+    record_event(
+        "integrity",
+        "info",
+        tr("Lokales Integritätssiegel für den aktuellen Zustand neu gesetzt.", "Local integrity seal reset for the current state."),
+        notify=False,
+    )
+
+
 def print_page_footer(actions: str) -> None:
     print(style("  " + "─" * 76, DIM))
     print(f"  {actions}")
@@ -2984,6 +3414,7 @@ def network_screen(state: dict) -> str:
 
 def files_screen(state: dict) -> str:
     """Eigene interaktive Seite für den Datei-Tracker."""
+    state.setdefault("text_diffs", False)
     reset_next = False
     while True:
         clear_screen()
@@ -2996,6 +3427,7 @@ def files_screen(state: dict) -> str:
             ignore_patterns=state["ignore_patterns"],
             skip_large_file_list=prompt_skip_file_list,
             scan_progress=make_file_scan_progress(),
+            show_text_diffs=state["text_diffs"],
         )
         reset_next = False
 
@@ -3026,6 +3458,7 @@ def files_screen(state: dict) -> str:
 
 def full_check_screen(state: dict) -> str:
     """Eigene interaktive Seite für den Komplett-Check."""
+    state.setdefault("text_diffs", False)
     while True:
         clear_screen()
         draw_nav_bar("full")
@@ -3043,6 +3476,7 @@ def full_check_screen(state: dict) -> str:
             ignore_patterns=state["ignore_patterns"],
             skip_large_file_list=prompt_skip_file_list,
             scan_progress=make_file_scan_progress(),
+            show_text_diffs=state["text_diffs"],
         )
 
         ping_val = tr("EIN", "ON") if state["ping_subnet"] else tr("AUS", "OFF")
@@ -3071,6 +3505,7 @@ def full_check_screen(state: dict) -> str:
 
 def run_live_watch(state: dict, interactive: bool = False) -> str:
     """Dauerüberwachung auf eigenem Bildschirm – mit direktem Seitenwechsel."""
+    state.setdefault("text_diffs", False)
     round_num = 0
     next_network_check = 0.0
     next_file_check = 0.0
@@ -3104,6 +3539,7 @@ def run_live_watch(state: dict, interactive: bool = False) -> str:
                     ignore_patterns=state["ignore_patterns"],
                     quiet=True,
                     scan_progress=make_file_scan_progress() if interactive else None,
+                    show_text_diffs=state["text_diffs"],
                 )
                 next_file_check = time.monotonic() + LIVE_FILE_CHECK_INTERVAL
 
@@ -3161,6 +3597,7 @@ def run_live_watch(state: dict, interactive: bool = False) -> str:
 def settings_screen(state: dict) -> str:
     """Eigene interaktive Seite für Einstellungen (dauerhaft in SQLite gespeichert)."""
     state.setdefault("protected_dirs", [])
+    state.setdefault("text_diffs", False)
     while True:
         clear_screen()
         draw_nav_bar("settings")
@@ -3176,13 +3613,19 @@ def settings_screen(state: dict) -> str:
         print(f"  {style('[I]', CYAN)} {tr('Netzwerkintervall ändern    ', 'Change network interval     ')}{style(str(state['interval']) + tr(' Sek.', ' sec'), BOLD)}")
         print(f"  {style('[G]', CYAN)} {tr('Ignorier-Muster ändern      ', 'Change ignore patterns      ')}{style(ignore_label, BOLD)}")
         print(f"  {style('[L]', CYAN)} {tr('Datei-Limit ändern          ', 'Change file limit           ')}{style(str(state['max_files']) + tr(' Dateien', ' files'), BOLD)}")
+        text_diff_label = style(tr("EIN", "ON"), GREEN) if state["text_diffs"] else style(tr("AUS", "OFF"), DIM)
+        print(f"  {style('[D]', CYAN)} {tr('Begrenzte Text-Diffs         ', 'Bounded text diffs          ')}{text_diff_label}")
+        integrity_label = style(tr("Warnung", "Warning"), GOLD) if _BASELINE_INTEGRITY_COMPROMISED else style(tr("OK", "OK"), GREEN)
+        print(f"  {style('[J]', CYAN)} {tr('Integritätssiegel            ', 'Integrity seal              ')}{integrity_label}")
+        if _BASELINE_INTEGRITY_COMPROMISED:
+            print(f"      {style(_BASELINE_INTEGRITY_WARNING, GOLD)}")
         print(f"  {style('[A]', CYAN)} {tr('Live-Benachrichtigungen     ', 'Live notifications          ')}{notify_label}")
         print(f"  {style('[T]', CYAN)} {tr('Sprache wechseln            ', 'Switch language             ')}{style(lang_label, BOLD)}")
         print(f"  {style('[X]', GOLD)} {tr('Vergleichsstände neu setzen ', 'Reset baselines             ')}{style(tr('(Geräte & Dateien)', '(Devices & files)'), DIM)}")
         print(f"  {style('[B]', ORANGE)} {tr('Feuer-Banner abspielen      ', 'Replay fire banner          ')}{style(tr('(Start-Animation)', '(Startup animation)'), DIM)}")
         print()
         print_page_footer(
-            f"{style('[O]', CYAN)} {tr('Ordner', 'Dir')} {style('[C]', CYAN)} {tr('Schutz', 'Protect')} {style('[P]', CYAN)} Ping {style('[N]', CYAN)} {tr('Ziel', 'Target')} {style('[I]', CYAN)} {tr('Int.', 'Int.')} {style('[G]', CYAN)} {tr('Must.', 'Ign.')} {style('[L]', CYAN)} Lim {style('[A]', CYAN)} Alert {style('[T]', CYAN)} DE/EN {style('[X]', GOLD)} Rst {style('[B]', ORANGE)} Fire"
+            f"{style('[O]', CYAN)} {tr('Ordner', 'Dir')} {style('[C]', CYAN)} {tr('Schutz', 'Protect')} {style('[P]', CYAN)} Ping {style('[N]', CYAN)} {tr('Ziel', 'Target')} {style('[I]', CYAN)} {tr('Int.', 'Int.')} {style('[G]', CYAN)} {tr('Must.', 'Ign.')} {style('[L]', CYAN)} Lim {style('[D]', CYAN)} Diff {style('[J]', CYAN)} Seal {style('[A]', CYAN)} Alert {style('[T]', CYAN)} DE/EN {style('[X]', GOLD)} Rst {style('[B]', ORANGE)} Fire"
         )
 
         key = read_key()
@@ -3209,6 +3652,11 @@ def settings_screen(state: dict) -> str:
         elif key == "l":
             prompt_max_files(state)
             save_settings(state)
+        elif key == "d":
+            state["text_diffs"] = not state["text_diffs"]
+            save_settings(state)
+        elif key == "j":
+            prompt_accept_current_integrity()
         elif key == "a":
             state["notifications"] = not state["notifications"]
             set_notifications_enabled(state["notifications"])
@@ -3232,6 +3680,7 @@ def settings_screen(state: dict) -> str:
                 max_files=state["max_files"],
                 ignore_patterns=state["ignore_patterns"],
                 scan_progress=make_file_scan_progress(),
+                show_text_diffs=state["text_diffs"],
             )
             wait_for_enter(tr("Enter für zurück zu den Einstellungen...", "Press Enter to return to settings..."))
         elif key == "b":
@@ -3437,6 +3886,8 @@ def main() -> int:
     parser.add_argument("-d", "--dir", action="append", default=None, help="Ordner für den Datei-Tracker (mehrfach nutzbar) / Watched folder (repeatable).")
     parser.add_argument("--ignore", default="", help="Kommagetrennte Ignorier-Muster / Comma-separated ignore patterns.")
     parser.add_argument("--max-files", type=int, default=MAX_FILES, help=f"Maximale Dateianzahl / Max files (default: {MAX_FILES}).")
+    parser.add_argument("--text-diffs", action="store_true", help="Begrenzte Text-Diffs für kleine UTF-8-Dateien aktivieren / Enable bounded text diffs for small UTF-8 files.")
+    parser.add_argument("--accept-integrity", action="store_true", help="Aktuellen lokalen Baseline-Zustand als vertrauenswürdig versiegeln / Trust and seal the current local baseline state.")
     parser.add_argument("--export-logs", choices=("md", "json", "csv"), help="Ereignis-Log exportieren / Export event log.")
     parser.add_argument("--export-out", default=None, help="Zielpfad für --export-logs / Target path for --export-logs.")
     parser.add_argument("--redact", action="store_true", help="Nachrichten im Ereignis-Export schwärzen / Redact event export messages.")
@@ -3460,6 +3911,8 @@ def main() -> int:
             or args.export_out
             or args.redact
             or args.reset_baseline
+            or args.text_diffs
+            or args.accept_integrity
         ):
             parser.error("--security-audit cannot be combined with scan, export, or reset options.")
         if args.lang:
@@ -3518,11 +3971,26 @@ def main() -> int:
         if cli_network_interface is None:
             parser.error(f"Could not find a usable IPv4 address for interface {args.interface!r}.")
 
+    db_was_present = DB_FILE.exists()
     saved_settings = load_settings()
     if args.lang:
         set_language(args.lang)
     elif isinstance(saved_settings.get("lang"), str):
         set_language(str(saved_settings["lang"]))
+
+    integrity_warnings = verify_baseline_integrity(db_was_present)
+    for warning in integrity_warnings:
+        record_event("integrity", "warn", warning, notify=False)
+        if not args.json:
+            print(style(tr(f"Integritätswarnung: {warning}", f"Integrity warning: {warning}"), GOLD), file=sys.stderr)
+    if args.accept_integrity:
+        update_baseline_integrity_seal(accept_current=True)
+        record_event(
+            "integrity",
+            "info",
+            tr("Lokales Integritätssiegel für den aktuellen Zustand neu gesetzt.", "Local integrity seal reset for the current state."),
+            notify=False,
+        )
 
     if args.export_logs:
         events = load_history_events()
@@ -3586,6 +4054,7 @@ def main() -> int:
         else []
     )
     default_max_files = int(saved_settings.get("max_files", MAX_FILES)) if isinstance(saved_settings.get("max_files"), int) else MAX_FILES
+    default_text_diffs = bool(saved_settings.get("text_diffs", False))
     default_notify = bool(saved_settings.get("notifications", False))
 
     state = {
@@ -3597,6 +4066,7 @@ def main() -> int:
         "interval": max(5, args.watch) if args.watch else max(5, default_interval),
         "ignore_patterns": parse_ignore_patterns(args.ignore) if args.ignore else default_ignore,
         "max_files": max(10, args.max_files) if args.max_files != MAX_FILES else max(10, default_max_files),
+        "text_diffs": bool(args.text_diffs or default_text_diffs),
         "notifications": bool(args.notify) or default_notify,
     }
     set_notifications_enabled(state["notifications"])
@@ -3609,6 +4079,8 @@ def main() -> int:
         or args.watch is not None
         or args.json
         or cli_network_target
+        or args.text_diffs
+        or args.accept_integrity
     )
     if not direct_mode and sys.stdin.isatty() and sys.stdout.isatty():
         return interactive_menu(state, choose_language=(args.lang is None))
@@ -3639,12 +4111,20 @@ def main() -> int:
                     reset=args.reset_baseline,
                     max_files=state["max_files"],
                     ignore_patterns=state["ignore_patterns"],
+                    show_text_diffs=state["text_diffs"],
                 )
                 file_result = {
                     "folders": [str(p) for p in state["watch_dirs"]],
                     "checked_files": checked,
                     "changes": changes,
                     "incomplete": incomplete,
+                    "scan_status": [
+                        {
+                            "folder": str(folder),
+                            **(load_file_scan_status(str(folder.resolve())) or {}),
+                        }
+                        for folder in state["watch_dirs"]
+                    ],
                 }
         print(
             json.dumps(
@@ -3675,6 +4155,7 @@ def main() -> int:
             reset=args.reset_baseline,
             max_files=state["max_files"],
             ignore_patterns=state["ignore_patterns"],
+            show_text_diffs=state["text_diffs"],
         )
     return 0
 

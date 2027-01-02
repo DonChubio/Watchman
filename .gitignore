@@ -6,6 +6,7 @@ watchman.db-journal
 file_baseline.json
 known_devices.json
 watchman_events.jsonl
+watchman_integrity.json
 watchman_export_*
 
 # Python & macOS
