@@ -75,6 +75,9 @@ New devices and file changes remain flagged until you explicitly replace the bas
 - Auth audit against a custom log file as JSON: `python3 watchman.py --auth-audit --auth-log /path/to/auth.log --auth-window 300 --auth-threshold 5 --json`
 - Dependency / CVE audit via OSV.dev: `python3 watchman.py --dep-audit -d /path/to/project`
 - Offline manifest inventory without querying OSV.dev: `python3 watchman.py --dep-audit --dep-offline -d /path/to/project --json`
+- Threat-Intel enrichment (local IOC file or AbuseIPDB/VirusTotal env keys): `python3 watchman.py --threat-intel --ioc-file /path/to/iocs.txt --json`
+- Read-only privilege & permission audit: `python3 watchman.py --perm-audit -d /path/to/project`
+- Capture a forensic incident-triage snapshot (JSON or Markdown): `python3 watchman.py --triage --triage-format md --redact`
 
 ## Tests
 
@@ -93,6 +96,12 @@ Use only on your own network and your own directories. Baselines and event logs 
 `--auth-audit` (`anomaly_detector.py`, stdlib-only) inspects authentication logs read-only across macOS (`log show`), Linux (`/var/log/auth.log`, `/var/log/secure`, or `journalctl`), Windows (Security Event Log IDs `4625`/`4624`), or any custom file passed via `--auth-log`. It uses sliding-window counters (`--auth-window`, `--auth-threshold`, `--auth-lookback`) to flag brute-force bursts, password spraying, and logins succeeding after repeated failures, and correlates them with recent file-integrity alerts stored in `watchman.db`. Findings are logged and deduplicated under the History filter **Auth / Anomalies** (`0` = no findings, `1` = findings detected, `2` = log unreadable/unsupported).
 
 `--dep-audit` (`dependency_auditor.py`, stdlib-only) discovers `requirements*.txt`, `pyproject.toml`, `poetry.lock`, `package-lock.json`, `package.json`, and `Cargo.lock` inside watched folders (skipping `.git`, `node_modules`, `.venv`, etc.) and queries the keyless [OSV.dev](https://osv.dev/) batch API for known vulnerabilities and fix versions. Unpinned dependencies are counted separately. Use `--dep-offline` to parse manifests without making network requests. Findings are stored and deduplicated under the History filter **Dependencies** (`0` = no known vulnerabilities, `1` = vulnerabilities found, `2` = API/read error).
+
+`--threat-intel` (`threat_intel.py`, stdlib-only) enriches public IPs, domains, and SHA-256 hashes (from Watchman events, `--ti-ip`/`--ti-domain`/`--ti-hash`, or opt-in `--ti-include-hashes`) against a local offline IOC blocklist (`--ioc-file`), **AbuseIPDB v2** (`ABUSEIPDB_API_KEY`), and **VirusTotal v3** (`VT_API_KEY`). Private/local/reserved IPs are skipped before any external call, API keys are read from environment variables only, and results are cached for 24 hours in `watchman.db` (`threat_intel_cache`). Exit codes: `0` clean, `1` suspicious/malicious hit, `2` no feed configured or API error.
+
+`--perm-audit` (`permission_audit.py`, stdlib-only) checks sensitive dotfiles/keys (`~/.ssh`, `~/.gnupg`, `~/.aws/credentials`, `~/.kube/config`, `~/.netrc`), world-writable entries and SUID/SGID binaries inside scanned folders, `PATH` hygiene, and user cronjobs (macOS/Linux) or scheduled tasks running from user-writable folders (Windows). Strictly read-only, never requests elevation (`0` ok, `1` findings).
+
+`--triage` (`incident_triage.py`, stdlib-only) captures a timestamped read-only forensic snapshot (host info, running processes, network connections/sockets, recent logins, and recent Watchman alerts), writes JSON or Markdown (`--triage-format md`, optional `--triage-out` and `--redact`), and prints a SHA-256 integrity digest. Triage files (`watchman_triage_*`) remain local and are ignored via `.gitignore`.
 
 `--redact` replaces exported event messages with `[REDACTED]` while keeping timestamps, scope, and level. The scan target (automatic, interface, or CIDR) is persisted in Settings. `--interface` and `--subnet` override the saved target for the current invocation only. If a saved interface is unavailable, Watchman warns and falls back to automatic detection. Scan summaries are stored separately from device alerts; the latest 5,000 are retained and included in History and exports. Live Watch polls file metadata every 2 seconds by default (detection only, no blocking); network checks keep their configured interval.
 

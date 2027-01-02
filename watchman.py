@@ -41,6 +41,9 @@ from typing import Callable, Literal, TypedDict
 
 import anomaly_detector
 import dependency_auditor
+import incident_triage
+import permission_audit
+import threat_intel
 
 try:
     import termios
@@ -504,6 +507,16 @@ def _open_db() -> sqlite3.Connection:
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS threat_intel_cache (
+                    indicator_type TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    verdict TEXT NOT NULL,
+                    score INTEGER NOT NULL DEFAULT 0,
+                    provider TEXT NOT NULL DEFAULT '',
+                    detail TEXT NOT NULL DEFAULT '',
+                    checked_at INTEGER NOT NULL,
+                    PRIMARY KEY (indicator_type, value)
                 );
                 """
             )
@@ -1554,6 +1567,218 @@ def print_dependency_audit_report(report: dependency_auditor.DependencyReport) -
         print(f"  {style('•', fcolor)} [{finding['severity'].upper()}] {detail}")
         for manifest_path in finding["manifests"][:3]:
             print(f"    ↳ {style(manifest_path, DIM)}")
+
+
+def load_threat_intel_cache(
+    indicator_type: str,
+    value: str,
+    ttl_seconds: int = threat_intel.DEFAULT_CACHE_TTL_SECONDS,
+) -> dict[str, object] | None:
+    cutoff = int(time.time()) - max(60, ttl_seconds)
+    with _db_session() as conn:
+        row = conn.execute(
+            "SELECT verdict, score, provider, detail, checked_at FROM threat_intel_cache "
+            "WHERE indicator_type = ? AND value = ? AND checked_at >= ?",
+            (indicator_type, value, cutoff),
+        ).fetchone()
+    if row is None:
+        return None
+    return {
+        "verdict": row["verdict"],
+        "score": int(row["score"]),
+        "provider": row["provider"],
+        "detail": row["detail"],
+        "checked_at": int(row["checked_at"]),
+    }
+
+
+def save_threat_intel_cache(
+    indicator_type: str,
+    value: str,
+    verdict: str,
+    score: int,
+    provider: str,
+    detail: str,
+) -> None:
+    with _db_session() as conn:
+        conn.execute(
+            "INSERT INTO threat_intel_cache (indicator_type, value, verdict, score, provider, detail, checked_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(indicator_type, value) DO UPDATE SET "
+            "verdict = excluded.verdict, score = excluded.score, provider = excluded.provider, "
+            "detail = excluded.detail, checked_at = excluded.checked_at",
+            (indicator_type, value, verdict, int(score), provider, detail, int(time.time())),
+        )
+
+
+def load_baseline_sha256_indicators(limit: int = 20) -> list[threat_intel.Indicator]:
+    if not DB_FILE.exists():
+        return []
+    try:
+        conn = sqlite3.connect(f"file:{DB_FILE}?mode=ro", uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                "SELECT DISTINCT sha256 FROM file_baselines WHERE length(sha256) = 64 LIMIT ?",
+                (max(1, limit),),
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return []
+    return [
+        threat_intel.Indicator(kind="sha256", value=str(row["sha256"]).lower(), origin="baseline")
+        for row in rows
+    ]
+
+
+def record_threat_intel_audit(report: threat_intel.ThreatIntelReport) -> None:
+    findings = report["findings"]
+    active_keys = {f"ti:{finding['id']}" for finding in findings}
+    clear_event_keys_except("ti:", active_keys)
+    if report["status"] == "unknown":
+        detail = report["note"] or tr("Kein Feed konfiguriert.", "No feed configured.")
+        record_event(
+            "threat_intel",
+            "warn",
+            tr(
+                f"Threat-Intel-Prüfung unvollständig: {detail}",
+                f"Threat-intel audit incomplete: {detail}",
+            ),
+            notify=False,
+        )
+        return
+    if not findings:
+        record_event(
+            "threat_intel",
+            "info",
+            tr(
+                f"Threat-Intel-Prüfung abgeschlossen: {report['indicators_checked']} Indikator(en) unauffällig.",
+                f"Threat-intel audit completed: {report['indicators_checked']} indicator(s) clean.",
+            ),
+        )
+        return
+    for finding in findings:
+        level = "alert" if finding["verdict"] == "malicious" else "warn"
+        msg = finding["detail_de"] if _LANG == "de" else finding["detail_en"]
+        record_event(
+            "threat_intel",
+            level,
+            msg,
+            notify=False,
+            event_key=f"ti:{finding['id']}",
+        )
+    mal_count = report["summary"]["malicious"]
+    send_notification(
+        tr("Watchman Threat-Intel-Fund", "Watchman threat-intel finding"),
+        tr(
+            f"{len(findings)} Treffer ({mal_count} bösartig).",
+            f"{len(findings)} hit(s) ({mal_count} malicious).",
+        ),
+    )
+
+
+def print_threat_intel_report(report: threat_intel.ThreatIntelReport) -> None:
+    status_labels = {
+        "ok": (tr("OK", "OK"), GREEN),
+        "needs_attention": (tr("Handlungsbedarf", "Needs attention"), RED),
+        "unknown": (tr("Nicht ermittelbar", "Unknown"), GOLD),
+    }
+    verdict_colors = {
+        "malicious": RED,
+        "suspicious": GOLD,
+        "clean": GREEN,
+        "unknown": DIM,
+    }
+    label, color = status_labels[report["status"]]
+    providers = ", ".join(report["providers_active"]) or tr("keine", "none")
+    print(style(tr("THREAT-INTEL-ENRICHER (nur lesend)", "THREAT-INTEL ENRICHER (read-only)"), CYAN))
+    print(
+        f"  {tr('Feeds', 'Feeds')}: {providers} · "
+        f"{tr('Status', 'Status')}: {style(label, color)}"
+    )
+    print(
+        f"  {tr('Geprüft', 'Checked')}: {report['indicators_checked']} · "
+        f"{tr('Private IPs übersprungen', 'Private IPs skipped')}: {report['skipped_private_ips']} · "
+        f"{tr('Cache-Treffer', 'Cache hits')}: {report['cache_hits']}"
+    )
+    if report["note"]:
+        print(f"  {style('•', GOLD)} {report['note']}")
+    if not report["findings"]:
+        if report["status"] == "ok":
+            print(
+                f"  {style('•', GREEN)} "
+                f"{tr('Keine verdächtigen oder bösartigen Indikatoren gefunden.', 'No suspicious or malicious indicators found.')}"
+            )
+        return
+    for finding in report["findings"]:
+        vcolor = verdict_colors[finding["verdict"]]
+        detail = finding["detail_de"] if _LANG == "de" else finding["detail_en"]
+        print(f"  {style('•', vcolor)} [{finding['verdict'].upper()}] {detail}")
+
+
+def record_permission_audit(report: permission_audit.PermissionReport) -> None:
+    findings = report["findings"]
+    active_keys = {f"perm:{finding['id']}" for finding in findings}
+    clear_event_keys_except("perm:", active_keys)
+    if not findings:
+        record_event(
+            "permissions",
+            "info",
+            tr(
+                f"Rechte-Audit abgeschlossen: {len(report['checks_run'])} Prüfung(en) ohne Befund.",
+                f"Permission audit completed: {len(report['checks_run'])} check(s) with no findings.",
+            ),
+        )
+        return
+    for finding in findings:
+        level = "alert" if finding["severity"] in {"critical", "high"} else "warn"
+        msg = finding["detail_de"] if _LANG == "de" else finding["detail_en"]
+        record_event(
+            "permissions",
+            level,
+            msg,
+            notify=False,
+            event_key=f"perm:{finding['id']}",
+        )
+    crit_or_high = report["summary"]["critical"] + report["summary"]["high"]
+    send_notification(
+        tr("Watchman Rechte-Audit", "Watchman permission audit"),
+        tr(
+            f"{len(findings)} Befund(e) ({crit_or_high} hoch/kritisch).",
+            f"{len(findings)} finding(s) ({crit_or_high} high/critical).",
+        ),
+    )
+
+
+def print_permission_audit_report(report: permission_audit.PermissionReport) -> None:
+    status_labels = {
+        "ok": (tr("OK", "OK"), GREEN),
+        "needs_attention": (tr("Handlungsbedarf", "Needs attention"), RED),
+        "unknown": (tr("Nicht ermittelbar", "Unknown"), GOLD),
+    }
+    sev_colors = {"critical": RED, "high": RED, "medium": GOLD, "info": CYAN}
+    label, color = status_labels[report["status"]]
+    print(style(tr("PRIVILEGE- & PERMISSION-AUDIT (nur lesend)", "PRIVILEGE & PERMISSION AUDIT (read-only)"), CYAN))
+    print(
+        f"  {tr('Plattform', 'Platform')}: {report['platform']} · "
+        f"{tr('Status', 'Status')}: {style(label, color)} · "
+        f"{tr('Checks', 'Checks')}: {', '.join(report['checks_run'])}"
+    )
+    if report["note"]:
+        print(f"  {style('•', GOLD)} {report['note']}")
+    if not report["findings"]:
+        print(
+            f"  {style('•', GREEN)} "
+            f"{tr('Keine unsicheren Berechtigungen oder SUID/Cron-Risiken gefunden.', 'No insecure permissions or SUID/cron risks found.')}"
+        )
+        return
+    for finding in report["findings"]:
+        fcolor = sev_colors[finding["severity"]]
+        detail = finding["detail_de"] if _LANG == "de" else finding["detail_en"]
+        rec = finding["recommendation_de"] if _LANG == "de" else finding["recommendation_en"]
+        print(f"  {style('•', fcolor)} [{finding['severity'].upper()}] {detail}")
+        print(f"    {tr('Empfehlung', 'Recommendation')}: {rec}")
 
 
 def record_security_audit(report: SecurityAuditReport) -> None:
@@ -4402,7 +4627,7 @@ def prompt_export_events(events: list[dict[str, str]]) -> None:
 
 def history_screen(state: dict) -> str:
     """Eigene interaktive Seite für das Ereignis-Protokoll."""
-    filters = ("alle", "alarme", "network", "files", "security", "auth", "dependencies")
+    filters = ("alle", "alarme", "network", "files", "security", "auth", "dependencies", "threat_intel", "permissions", "triage")
     filter_idx = 0
     search_query = ""
     selected_index = 0
@@ -4416,13 +4641,16 @@ def history_screen(state: dict) -> str:
             "security": tr("Sicherheit", "Security"),
             "auth": tr("Auth / Anomalien", "Auth / Anomalies"),
             "dependencies": tr("Abhängigkeiten", "Dependencies"),
+            "threat_intel": tr("Threat Intel", "Threat Intel"),
+            "permissions": tr("Rechte / Audit", "Permissions"),
+            "triage": tr("Triage", "Triage"),
         }
         clear_screen()
         draw_nav_bar("history")
         total_events = count_history_entries()
         if mode == "alarme":
             shown = load_history_events(alerts_only=True, search=search_query, include_status=True)
-        elif mode in ("network", "files", "security", "auth", "dependencies"):
+        elif mode in ("network", "files", "security", "auth", "dependencies", "threat_intel", "permissions", "triage"):
             shown = load_history_events(kind=mode, search=search_query, include_status=True)
         else:
             shown = load_history_events(search=search_query, include_status=True)
@@ -4587,6 +4815,17 @@ def main() -> int:
     parser.add_argument("--auth-lookback", type=int, default=60, metavar="MIN", help="Rückblick-Zeitraum für System-Logs in Minuten / Lookback period for system logs in minutes (default: 60).")
     parser.add_argument("--dep-audit", action="store_true", help="Abhängigkeiten (requirements, pyproject, package-lock, Cargo.lock) über OSV.dev auf CVEs prüfen / Audit dependencies for known CVEs via OSV.dev.")
     parser.add_argument("--dep-offline", action="store_true", help="Nur Manifeste einlesen, ohne OSV.dev abzufragen / Parse manifests only without querying OSV.dev.")
+    parser.add_argument("--threat-intel", action="store_true", help="Öffentliche IPs, Domains und optional Hashes gegen AbuseIPDB, VirusTotal oder lokale IOC-Listen prüfen / Enrich IOCs against AbuseIPDB, VirusTotal, or a local IOC file.")
+    parser.add_argument("--ioc-file", default=None, metavar="PATH", help="Lokale Offline-IOC-Liste (Text oder JSON) für --threat-intel / Local offline IOC blocklist for --threat-intel.")
+    parser.add_argument("--ti-ip", action="append", default=None, metavar="IP", help="IP-Adresse prüfen (mehrfach nutzbar) / IP indicator to check (repeatable).")
+    parser.add_argument("--ti-domain", action="append", default=None, metavar="DOMAIN", help="Domain prüfen (mehrfach nutzbar) / Domain indicator to check (repeatable).")
+    parser.add_argument("--ti-hash", action="append", default=None, metavar="SHA256", help="SHA-256-Hash prüfen (mehrfach nutzbar) / SHA-256 hash indicator to check (repeatable).")
+    parser.add_argument("--ti-include-hashes", action="store_true", help="SHA-256-Hashes aus Watchman-Baselines einbeziehen / Include SHA-256 hashes from Watchman baselines.")
+    parser.add_argument("--ti-no-cache", action="store_true", help="Lokalen Threat-Intel-Cache für diesen Lauf umgehen / Bypass local threat-intel cache.")
+    parser.add_argument("--perm-audit", action="store_true", help="Nur lesendes Privilege- & Permission-Audit (SSH-Rechte, SUID/SGID, PATH, Cronjobs/Tasks) / Run read-only privilege & permission audit.")
+    parser.add_argument("--triage", action="store_true", help="Forensischen Incident-Triage-Snapshot erstellen (Prozesse, Sockets, Logins, Watchman-Alarme) / Collect read-only incident triage snapshot.")
+    parser.add_argument("--triage-format", choices=("json", "md"), default="json", help="Format für --triage (json oder md) / Output format for --triage (json or md).")
+    parser.add_argument("--triage-out", default=None, metavar="PATH", help="Zielpfad für den Triage-Snapshot / Target path for the triage snapshot.")
     parser.add_argument("--watch", type=int, metavar="SEC", help="Dauerüberwachung starten / Start live watch.")
     parser.add_argument("--ping-subnet", action="store_true", help="ARP-Tabelle per Ping-Sweep auffrischen / Refresh ARP via ping sweep.")
     network_target = parser.add_mutually_exclusive_group()
@@ -4633,7 +4872,7 @@ def main() -> int:
         parser.error("--preview-reset-baseline cannot be combined with scan, export, or integrity options.")
 
     if args.install_autostart or args.remove_autostart or args.autostart_status:
-        if any((args.security_audit, args.auth_audit, args.dep_audit, args.network, args.files, args.once, args.watch is not None, args.reset_baseline, args.preview_reset_baseline, args.export_logs, args.json)):
+        if any((args.security_audit, args.auth_audit, args.dep_audit, args.threat_intel, args.perm_audit, args.triage, args.network, args.files, args.once, args.watch is not None, args.reset_baseline, args.preview_reset_baseline, args.export_logs, args.json)):
             parser.error("Autostart options cannot be combined with scan, audit, export, or reset options.")
         saved = load_settings()
         interval = saved.get("interval", 30)
@@ -4651,6 +4890,10 @@ def main() -> int:
             or args.auth_log
             or args.dep_audit
             or args.dep_offline
+            or args.threat_intel
+            or args.ioc_file
+            or args.perm_audit
+            or args.triage
             or args.network
             or args.files
             or args.once
@@ -4717,6 +4960,10 @@ def main() -> int:
             args.security_audit
             or args.dep_audit
             or args.dep_offline
+            or args.threat_intel
+            or args.ioc_file
+            or args.perm_audit
+            or args.triage
             or args.network
             or args.files
             or args.once
@@ -4784,6 +5031,10 @@ def main() -> int:
         if (
             args.security_audit
             or args.auth_audit
+            or args.threat_intel
+            or args.ioc_file
+            or args.perm_audit
+            or args.triage
             or args.network
             or args.files
             or args.once
@@ -4839,6 +5090,209 @@ def main() -> int:
 
     if args.dep_offline:
         parser.error("--dep-offline requires --dep-audit.")
+
+    if args.threat_intel:
+        if (
+            args.security_audit
+            or args.auth_audit
+            or args.dep_audit
+            or args.perm_audit
+            or args.triage
+            or args.network
+            or args.files
+            or args.once
+            or args.watch is not None
+            or args.ping_subnet
+            or args.interface is not None
+            or args.subnet is not None
+            or args.dir
+            or args.ignore
+            or args.export_logs
+            or args.export_out
+            or args.redact
+            or args.reset_baseline
+            or args.confirm_reset_baseline
+            or args.preview_reset_baseline
+            or args.text_diffs
+            or args.accept_integrity
+        ):
+            parser.error("--threat-intel cannot be combined with scan, export, or reset options.")
+        if args.lang:
+            set_language(args.lang)
+        if args.notify:
+            set_notifications_enabled(True)
+        else:
+            notifications_enabled, notification_error = load_notifications_read_only()
+            set_notifications_enabled(notifications_enabled)
+            if notification_error:
+                print(
+                    style(
+                        tr(
+                            f"Benachrichtigungen deaktiviert: Einstellung nicht lesbar ({notification_error}).",
+                            f"Notifications disabled: could not read setting ({notification_error}).",
+                        ),
+                        GOLD,
+                    ),
+                    file=sys.stderr,
+                )
+        indicators: list[threat_intel.Indicator] = []
+        for raw_ip in args.ti_ip or []:
+            indicators.append(threat_intel.Indicator(kind="ip", value=raw_ip, origin="cli"))
+        for raw_dom in args.ti_domain or []:
+            indicators.append(threat_intel.Indicator(kind="domain", value=raw_dom, origin="cli"))
+        for raw_hash in args.ti_hash or []:
+            indicators.append(threat_intel.Indicator(kind="sha256", value=raw_hash, origin="cli"))
+        if DB_FILE.exists():
+            indicators.extend(threat_intel.extract_ips_from_events(load_events(limit=200)))
+        if args.ti_include_hashes:
+            indicators.extend(load_baseline_sha256_indicators(limit=20))
+        ti_report = threat_intel.run_threat_intel_audit(
+            indicators,
+            ioc_file=Path(args.ioc_file) if args.ioc_file else None,
+            cache_lookup=None if args.ti_no_cache else load_threat_intel_cache,
+            cache_store=None if args.ti_no_cache else save_threat_intel_cache,
+            use_cache=not args.ti_no_cache,
+        )
+        record_threat_intel_audit(ti_report)
+        if args.json:
+            print(json.dumps(ti_report, indent=2, ensure_ascii=False))
+        else:
+            print_threat_intel_report(ti_report)
+        return threat_intel.threat_intel_exit_code(ti_report)
+
+    if any((args.ioc_file, args.ti_ip, args.ti_domain, args.ti_hash, args.ti_include_hashes, args.ti_no_cache)):
+        parser.error("Threat-intel options require --threat-intel.")
+
+    if args.perm_audit:
+        if (
+            args.security_audit
+            or args.auth_audit
+            or args.dep_audit
+            or args.threat_intel
+            or args.triage
+            or args.network
+            or args.files
+            or args.once
+            or args.watch is not None
+            or args.ping_subnet
+            or args.interface is not None
+            or args.subnet is not None
+            or args.ignore
+            or args.export_logs
+            or args.export_out
+            or args.redact
+            or args.reset_baseline
+            or args.confirm_reset_baseline
+            or args.preview_reset_baseline
+            or args.text_diffs
+            or args.accept_integrity
+        ):
+            parser.error("--perm-audit cannot be combined with scan, export, or reset options.")
+        if args.lang:
+            set_language(args.lang)
+        if args.notify:
+            set_notifications_enabled(True)
+        else:
+            notifications_enabled, notification_error = load_notifications_read_only()
+            set_notifications_enabled(notifications_enabled)
+            if notification_error:
+                print(
+                    style(
+                        tr(
+                            f"Benachrichtigungen deaktiviert: Einstellung nicht lesbar ({notification_error}).",
+                            f"Notifications disabled: could not read setting ({notification_error}).",
+                        ),
+                        GOLD,
+                    ),
+                    file=sys.stderr,
+                )
+        if args.dir:
+            perm_dirs = [Path(p).expanduser().resolve() for p in args.dir]
+        else:
+            saved_perm_dirs = load_settings().get("watch_dirs", [])
+            perm_dirs = (
+                [Path(str(p)).expanduser().resolve() for p in saved_perm_dirs]
+                if isinstance(saved_perm_dirs, list) and saved_perm_dirs
+                else [Path(".").resolve()]
+            )
+        perm_report = permission_audit.run_permission_audit(perm_dirs)
+        record_permission_audit(perm_report)
+        if args.json:
+            print(json.dumps(perm_report, indent=2, ensure_ascii=False))
+        else:
+            print_permission_audit_report(perm_report)
+        return permission_audit.permission_audit_exit_code(perm_report)
+
+    if args.triage:
+        if (
+            args.security_audit
+            or args.auth_audit
+            or args.dep_audit
+            or args.threat_intel
+            or args.perm_audit
+            or args.network
+            or args.files
+            or args.once
+            or args.watch is not None
+            or args.ping_subnet
+            or args.interface is not None
+            or args.subnet is not None
+            or args.dir
+            or args.ignore
+            or args.export_logs
+            or args.export_out
+            or args.reset_baseline
+            or args.confirm_reset_baseline
+            or args.preview_reset_baseline
+            or args.text_diffs
+            or args.accept_integrity
+        ):
+            parser.error("--triage cannot be combined with scan, export, or reset options.")
+        if args.lang:
+            set_language(args.lang)
+        alerts = load_events(limit=50, alerts_only=True) if DB_FILE.exists() else []
+        bundle = incident_triage.collect_triage_bundle(watchman_alerts=alerts, redact=args.redact)
+        ts_slug = datetime.now().strftime("%Y%m%d_%H%M%S")
+        default_out = BASE_DIR / f"watchman_triage_{ts_slug}.{args.triage_format}"
+        out_path = Path(args.triage_out) if args.triage_out else default_out
+        saved_path, sha256_hex = incident_triage.write_triage_bundle(
+            bundle, out_path, fmt=args.triage_format
+        )
+        record_event(
+            "triage",
+            "info",
+            tr(
+                f"Triage-Snapshot erstellt: {saved_path.name} (SHA-256: {sha256_hex[:12]}…)",
+                f"Triage snapshot created: {saved_path.name} (SHA-256: {sha256_hex[:12]}…)",
+            ),
+            notify=False,
+        )
+        summary_payload = {
+            "saved": str(saved_path),
+            "format": args.triage_format,
+            "sha256": sha256_hex,
+            "redacted": args.redact,
+            "processes": len(bundle["processes"]["entries"]),
+            "network_connections": len(bundle["network_connections"]["entries"]),
+            "recent_logins": len(bundle["recent_logins"]["entries"]),
+            "watchman_alerts": len(bundle["watchman_alerts"]),
+        }
+        if args.json:
+            print(json.dumps(summary_payload, indent=2, ensure_ascii=False))
+        else:
+            print(style(tr("INCIDENT-TRIAGE-SNAPSHOT ERSTELLT", "INCIDENT TRIAGE SNAPSHOT CREATED"), CYAN))
+            print(f"  {tr('Datei', 'File')}: {saved_path}")
+            print(f"  SHA-256: {sha256_hex}")
+            print(
+                f"  {tr('Prozesse', 'Processes')}: {summary_payload['processes']} · "
+                f"{tr('Sockets', 'Sockets')}: {summary_payload['network_connections']} · "
+                f"{tr('Logins', 'Logins')}: {summary_payload['recent_logins']} · "
+                f"{tr('Alarme', 'Alerts')}: {summary_payload['watchman_alerts']}"
+            )
+        return 0
+
+    if args.triage_out or args.triage_format != "json":
+        parser.error("--triage-out and --triage-format require --triage.")
 
     if args.redact and not args.export_logs:
         parser.error("--redact requires --export-logs.")

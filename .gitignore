@@ -8,6 +8,7 @@ known_devices.json
 watchman_events.jsonl
 watchman_integrity.json
 watchman_export_*
+watchman_triage_*
 
 # Python & macOS
 __pycache__/
