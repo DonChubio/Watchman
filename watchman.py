@@ -2371,6 +2371,17 @@ def cycle_page(current: str, step: int) -> str:
     return PAGE_ORDER[idx]
 
 
+def decode_arrow_sequence(prefix: str, sequence: str) -> str | None:
+    if prefix not in ("[", "O") or not sequence:
+        return None
+    return {
+        "A": "up",
+        "B": "down",
+        "C": "right",
+        "D": "left",
+    }.get(sequence[-1])
+
+
 def read_key(timeout: float | None = None) -> str | None:
     """Liest eine einzelne Taste (inkl. Pfeiltasten ←/→/↑/↓), optional mit Timeout."""
     if not sys.stdin.isatty() or termios is None or tty is None:
@@ -2396,24 +2407,16 @@ def read_key(timeout: float | None = None) -> str | None:
             return "enter"
         if ch == "\x1b":
             # Pfeiltasten & andere Escape-Sequenzen sauber lesen, ohne versehentlich ins Menü zu springen
-            if select.select([sys.stdin], [], [], 0.05)[0]:
+            if select.select([sys.stdin], [], [], 0.15)[0]:
                 seq = sys.stdin.read(1)
                 if seq in ("[", "O"):
                     rest = ""
-                    while select.select([sys.stdin], [], [], 0.05)[0]:
+                    while select.select([sys.stdin], [], [], 0.1)[0]:
                         nxt = sys.stdin.read(1)
                         rest += nxt
-                        if nxt.isalpha() or nxt == "~":
+                        if "@" <= nxt <= "~":
                             break
-                    if seq == "[":
-                        if rest == "A":
-                            return "up"
-                        if rest == "B":
-                            return "down"
-                        if rest == "C":
-                            return "right"
-                        if rest == "D":
-                            return "left"
+                    return decode_arrow_sequence(seq, rest)
                 return None
             return "esc"
         return ch.lower()
@@ -2563,7 +2566,7 @@ def browse_for_folder(start_dir: Path | None = None, nav_page: str = "files") ->
         print()
         print(
             f"  {style('[↑/↓]', CYAN)} {tr('Auswahl', 'Select')}   "
-            f"{style('[Enter]', CYAN)} {tr('Öffnen', 'Open')}   "
+            f"  {style('[→/Enter]', CYAN)} {tr('Öffnen', 'Open')}   "
             f"{style('[P]', GOLD)} {tr('Übergeordnet', 'Parent')}   "
             f"{style('[A]', GREEN)} {tr('Diesen Ordner hinzufügen', 'Add this folder')}   "
             f"{style('[Q]', DIM)} {tr('Abbrechen', 'Cancel')}"
@@ -2580,7 +2583,7 @@ def browse_for_folder(start_dir: Path | None = None, nav_page: str = "files") ->
             selected_index = (selected_index - 1) % len(directories)
         elif key == "down" and directories:
             selected_index = (selected_index + 1) % len(directories)
-        elif key == "enter" and directories:
+        elif key in ("enter", "right") and directories:
             current = directories[selected_index]
             selected_index = 0
 
