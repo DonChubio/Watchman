@@ -10,6 +10,14 @@ An interactive, zero-dependency Python security watcher (bilingual **English / D
 - `arp` for the network inventory
 - Optional ping sweep: `ping` and network information tools (`ip` on Linux, `route`/`ifconfig` on macOS, PowerShell on Windows). The sweep is skipped if subnet information is unavailable.
 
+### Quick Install (macOS)
+
+With Homebrew installed, this command installs Python and Git, clones the repository, and starts Watchman:
+
+```bash
+brew install python git && git clone https://github.com/DonChubio/Watchman.git && cd Watchman/watchman-feature && python3 watchman.py
+```
+
 ## Getting Started
 
 Run inside the project folder:
