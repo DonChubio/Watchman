@@ -44,6 +44,7 @@ New devices and file changes remain flagged until you explicitly confirm them vi
 - With live notifications (macOS): `python3 watchman.py --watch 30 --notify`
 - Reset baselines: `python3 watchman.py --reset-baseline`
 - Read-only macOS security check: `python3 watchman.py --security-audit`
+- Send security findings as macOS notifications: `python3 watchman.py --security-audit --notify`
 - Security report as JSON: `python3 watchman.py --security-audit --json`
 - Include folder permissions: `python3 watchman.py --security-audit --protect-dir ~/Documents --protect-dir ~/Pictures`
 - Optionally audit login items and LaunchAgents: `python3 watchman.py --security-audit --startup-audit`
@@ -59,7 +60,7 @@ python3 -m unittest discover -s tests -v
 
 Use only on your own network and your own directories. Baselines and event logs are stored transaction-safely in SQLite (`watchman.db`, Python stdlib `sqlite3`); any existing legacy files (`known_devices.json`, `file_baseline.json`, `watchman_events.jsonl`) are migrated automatically on first run. The database and default exports (`watchman.db*`, `watchman_export_*`) stay local and are excluded via `.gitignore`.
 
-`--security-audit` checks the macOS firewall, FileVault, and automatic update checks, and stores findings locally in `watchman.db`. Add or remove persistent protected folders in Settings (`[5]` → `[C]`); the audit includes them automatically. Repeated `--protect-dir` options add folders for one invocation only. The bounded folder check inspects group/other write bits and detects ACL entries, but does not calculate effective ACL permissions; folders with ACLs are therefore reported as unknown.
+`--security-audit` checks the macOS firewall, FileVault, and automatic update checks, and stores findings locally in `watchman.db`. Security and file alerts send a macOS notification when Settings (`[A]`) is enabled; `--notify` enables notifications for the current invocation. Add or remove persistent protected folders in Settings (`[5]` → `[C]`); the audit includes them automatically. Repeated `--protect-dir` options add folders for one invocation only. The bounded folder check inspects group/other write bits and detects ACL entries, but does not calculate effective ACL permissions; folders with ACLs are therefore reported as unknown.
 
 `--startup-audit` optionally inventories login items and LaunchAgents/Daemons. The first complete run saves a local baseline and reports it as unknown so you can review the entries. Later changes are reported and logged; after reviewing them, you can reset the baseline with `--reset-startup-baseline`. Watchman does not request administrator or Full Disk Access; unreadable areas remain marked incomplete. The audit does not change macOS security settings or install updates. Exit code `0` means all checks passed, `1` means at least one finding needs attention, and `2` means at least one check could not be determined or is unsupported and no finding needs attention.
 

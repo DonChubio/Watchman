@@ -45,6 +45,7 @@ Neue Geräte und Dateiänderungen bleiben so lange markiert, bis der Vergleichss
 - Mit Live-Benachrichtigungen (macOS): `python3 watchman.py --watch 30 --notify`
 - Vergleichsstand neu speichern: `python3 watchman.py --reset-baseline`
 - macOS-Sicherheitsstatus nur lesend prüfen: `python3 watchman.py --security-audit`
+- Sicherheitsbefunde als macOS-Mitteilung senden: `python3 watchman.py --security-audit --notify`
 - Sicherheitsbericht als JSON: `python3 watchman.py --security-audit --json`
 - Ordnerberechtigungen im Bericht ergänzen: `python3 watchman.py --security-audit --protect-dir ~/Documents --protect-dir ~/Pictures`
 - Anmeldeobjekte und LaunchAgents optional prüfen: `python3 watchman.py --security-audit --startup-audit`
@@ -60,7 +61,7 @@ python3 -m unittest discover -s tests -v
 
 Nur im eigenen Netzwerk und für eigene Verzeichnisse verwenden. Vergleichsstände und Ereignis-Logs werden transaktionssicher in SQLite (`watchman.db`, Python-Standardbibliothek `sqlite3`) gespeichert; vorhandene Alt-Dateien (`known_devices.json`, `file_baseline.json`, `watchman_events.jsonl`) werden beim ersten Start automatisch übernommen. Datenbank und Standard-Exporte (`watchman.db*`, `watchman_export_*`) bleiben lokal und sind per `.gitignore` ausgeschlossen.
 
-`--security-audit` prüft unter macOS lesend Firewall, FileVault und automatische Update-Prüfungen und protokolliert Befunde lokal in `watchman.db`. Im Einstellungsmenü (`[5]` → `[C]`) kannst du geschützte Ordner dauerhaft hinzufügen oder entfernen; der Bericht prüft diese Auswahl automatisch. Wiederholtes `--protect-dir` ergänzt Ordner nur für einen Aufruf. Die begrenzte Ordnerprüfung untersucht Gruppen-/Andere-Schreibbits und erkennt ACL-Einträge; ACL-Rechte werden nicht effektiv ausgewertet und deshalb als „nicht ermittelbar“ gemeldet.
+`--security-audit` prüft unter macOS lesend Firewall, FileVault und automatische Update-Prüfungen und protokolliert Befunde lokal in `watchman.db`. Sicherheits- und Dateialarme senden eine macOS-Mitteilung, wenn die Benachrichtigungsoption `[A]` aktiv ist; `--notify` aktiviert sie für den aktuellen Aufruf. Im Einstellungsmenü (`[5]` → `[C]`) kannst du geschützte Ordner dauerhaft hinzufügen oder entfernen; der Bericht prüft diese Auswahl automatisch. Wiederholtes `--protect-dir` ergänzt Ordner nur für einen Aufruf. Die begrenzte Ordnerprüfung untersucht Gruppen-/Andere-Schreibbits und erkennt ACL-Einträge; ACL-Rechte werden nicht effektiv ausgewertet und deshalb als „nicht ermittelbar“ gemeldet.
 
 Mit `--startup-audit` werden Anmeldeobjekte und LaunchAgents/Daemons optional inventarisiert. Der erste vollständige Lauf speichert eine lokale Baseline und meldet sie als „nicht ermittelbar“, damit du die Einträge prüfen kannst. Spätere Änderungen werden gemeldet und protokolliert; nach eigener Prüfung kannst du die Baseline mit `--reset-startup-baseline` neu setzen. Es werden keine Administrator- oder Full-Disk-Access-Rechte angefordert; nicht lesbare Bereiche bleiben als unvollständig markiert. Das Audit verändert keine macOS-Sicherheitseinstellungen und installiert keine Updates. Exit-Code `0` bedeutet alle Prüfungen OK, `1` mindestens ein Befund mit Handlungsbedarf und `2` mindestens eine nicht ermittelbare oder nicht unterstützte Prüfung ohne Befund mit Handlungsbedarf.
 

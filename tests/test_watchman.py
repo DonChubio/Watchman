@@ -191,7 +191,10 @@ class WatchmanTestCase(unittest.TestCase):
             ],
             "summary": {"ok": 0, "needs_attention": 1, "unknown": 0, "unsupported": 0},
         }
-        watchman.record_security_audit(report)
+        watchman.set_notifications_enabled(True)
+        with mock.patch.object(watchman, "send_notification") as notify:
+            watchman.record_security_audit(report)
+        notify.assert_called_once()
         events = watchman.load_events(kind="security")
         self.assertEqual(len(events), 1)
         self.assertIn("Firewall: needs_attention", events[0]["message"])
@@ -208,11 +211,19 @@ class WatchmanTestCase(unittest.TestCase):
             mock.patch.object(
                 watchman.sys,
                 "argv",
-                ["watchman.py", "--security-audit", "--startup-audit", "--reset-startup-baseline", "--json"],
+                [
+                    "watchman.py",
+                    "--security-audit",
+                    "--startup-audit",
+                    "--reset-startup-baseline",
+                    "--notify",
+                    "--json",
+                ],
             ),
             mock.patch.object(watchman, "load_protected_directories_read_only", return_value=([], None)),
             mock.patch.object(watchman, "run_security_posture_check", return_value=report) as audit,
             mock.patch.object(watchman, "record_security_audit"),
+            mock.patch.object(watchman, "set_notifications_enabled") as set_notifications,
             contextlib.redirect_stdout(io.StringIO()),
         ):
             result = watchman.main()
@@ -222,6 +233,7 @@ class WatchmanTestCase(unittest.TestCase):
             include_startup_items=True,
             reset_startup_baseline=True,
         )
+        set_notifications.assert_called_once_with(True)
 
     def test_parse_arp_output_filters_broadcast_and_incomplete(self) -> None:
         sample = "\n".join(
@@ -364,12 +376,15 @@ class WatchmanTestCase(unittest.TestCase):
     def test_protected_folder_profiles_persist_and_read_without_writes(self) -> None:
         folder = self.tmp / "protected"
         folder.mkdir()
-        watchman.save_settings({"protected_dirs": [folder]})
+        watchman.save_settings({"protected_dirs": [folder], "notifications": True})
         mtime_before = watchman.DB_FILE.stat().st_mtime_ns
         folders, error = watchman.load_protected_directories_read_only()
+        notifications_enabled, notification_error = watchman.load_notifications_read_only()
         mtime_after = watchman.DB_FILE.stat().st_mtime_ns
         self.assertIsNone(error)
+        self.assertIsNone(notification_error)
         self.assertEqual(folders, [str(folder)])
+        self.assertTrue(notifications_enabled)
         self.assertEqual(mtime_before, mtime_after)
 
     def test_security_audit_cli_emits_json_without_loading_settings(self) -> None:
@@ -395,6 +410,12 @@ class WatchmanTestCase(unittest.TestCase):
             ),
             mock.patch.object(
                 watchman,
+                "load_notifications_read_only",
+                return_value=(True, None),
+            ),
+            mock.patch.object(watchman, "set_notifications_enabled") as set_notifications,
+            mock.patch.object(
+                watchman,
                 "run_security_posture_check",
                 return_value=report,
             ) as audit,
@@ -410,6 +431,7 @@ class WatchmanTestCase(unittest.TestCase):
             include_startup_items=False,
             reset_startup_baseline=False,
         )
+        set_notifications.assert_called_once_with(True)
         log_audit.assert_called_once_with(report)
 
     def test_detect_default_route_subnet_on_linux(self) -> None:

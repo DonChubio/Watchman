@@ -765,7 +765,13 @@ def load_history_events(
     return events
 
 
-def record_event(kind: str, level: str, message: str, event_key: str | None = None) -> None:
+def record_event(
+    kind: str,
+    level: str,
+    message: str,
+    event_key: str | None = None,
+    notify: bool = True,
+) -> None:
     """Protokolliert ein Ereignis atomar in SQLite und benachrichtigt bei neuen Alarmen."""
     if event_key is not None and event_key in _ACTIVE_EVENT_KEYS:
         return
@@ -783,7 +789,7 @@ def record_event(kind: str, level: str, message: str, event_key: str | None = No
     if event_key is not None:
         _ACTIVE_EVENT_KEYS.add(event_key)
 
-    if level in ("alert", "warn"):
+    if notify and level in ("alert", "warn"):
         title = tr("Watchman Alarm", "Watchman Alert") if level == "alert" else tr("Watchman Hinweis", "Watchman Warning")
         send_notification(title, message)
 
@@ -810,7 +816,18 @@ def record_security_audit(report: SecurityAuditReport) -> None:
                 f"{check['label']}: {check['status']} — {check['detail']}",
                 f"{check['label']}: {check['status']} — {check['detail']}",
             ),
+            notify=False,
         )
+    labels = ", ".join(check["label"] for check in findings[:3])
+    if len(findings) > 3:
+        labels += tr(f" und {len(findings) - 3} weitere", f" and {len(findings) - 3} more")
+    send_notification(
+        tr("Watchman Sicherheitsbefund", "Watchman security finding"),
+        tr(
+            f"{len(findings)} Befund(e): {labels}",
+            f"{len(findings)} finding(s): {labels}",
+        ),
+    )
 
 
 def clear_event_keys(prefix: str) -> None:
@@ -1408,6 +1425,31 @@ def load_protected_directories_read_only() -> tuple[list[str], SecurityCheck | N
                 "Save the folder profile again in Settings.",
             ),
         }
+    return value, None
+
+
+def load_notifications_read_only() -> tuple[bool, str | None]:
+    if not DB_FILE.exists():
+        return False, None
+    try:
+        connection = sqlite3.connect(f"{DB_FILE.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            row = connection.execute(
+                "SELECT value FROM settings WHERE key = ?",
+                ("notifications",),
+            ).fetchone()
+        finally:
+            connection.close()
+    except sqlite3.Error as error:
+        return False, str(error)
+    if row is None:
+        return False, None
+    try:
+        value = json.loads(row[0])
+    except (TypeError, json.JSONDecodeError) as error:
+        return False, f"invalid notifications setting: {error}"
+    if not isinstance(value, bool):
+        return False, "invalid notifications setting format"
     return value, None
 
 
@@ -3258,6 +3300,22 @@ def main() -> int:
             set_language(args.lang)
         if args.reset_startup_baseline and not args.startup_audit:
             parser.error("--reset-startup-baseline requires --startup-audit.")
+        if args.notify:
+            set_notifications_enabled(True)
+        else:
+            notifications_enabled, notification_error = load_notifications_read_only()
+            set_notifications_enabled(notifications_enabled)
+            if notification_error:
+                print(
+                    style(
+                        tr(
+                            f"macOS-Mitteilungen deaktiviert: Einstellung nicht lesbar ({notification_error}).",
+                            f"macOS notifications disabled: could not read setting ({notification_error}).",
+                        ),
+                        GOLD,
+                    ),
+                    file=sys.stderr,
+                )
         saved_protected_dirs, profile_error = load_protected_directories_read_only()
         protected_dirs = list(dict.fromkeys([*saved_protected_dirs, *(args.protect_dir or [])]))
         report = run_security_posture_check(
