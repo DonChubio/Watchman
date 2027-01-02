@@ -738,6 +738,33 @@ class WatchmanTestCase(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(watchman.run_file_check(d1, ignore_patterns=["*.log"]), (1, 0, False))
 
+    def test_large_file_change_list_can_be_skipped_without_losing_events(self) -> None:
+        folder = self.tmp / "many-changes"
+        folder.mkdir()
+        paths = [folder / f"file-{index}.txt" for index in range(watchman.FILE_LIST_SKIP_THRESHOLD)]
+        for path in paths:
+            path.write_text("tracked")
+        with contextlib.redirect_stdout(io.StringIO()):
+            watchman.run_file_check(folder)
+        for path in paths:
+            path.unlink()
+
+        skip = mock.Mock(return_value=True)
+        output = io.StringIO()
+        with (
+            contextlib.redirect_stdout(output),
+            mock.patch.object(watchman, "play_file_list_sweep") as sweep,
+        ):
+            result = watchman.run_file_check(folder, skip_large_file_list=skip)
+
+        self.assertEqual(result, (0, watchman.FILE_LIST_SKIP_THRESHOLD, False))
+        skip.assert_called_once_with(watchman.FILE_LIST_SKIP_THRESHOLD)
+        sweep.assert_called_once_with(watchman.FILE_LIST_SKIP_THRESHOLD)
+        self.assertIn("Dateiliste übersprungen", output.getvalue())
+        self.assertNotIn("[GELÖSCHT]", output.getvalue())
+        file_events = watchman.load_history_events(kind="files")
+        self.assertEqual(sum(event["level"] == "warn" for event in file_events), watchman.FILE_LIST_SKIP_THRESHOLD)
+
     def test_file_limit_only_truncates_when_more_files_exist(self) -> None:
         folder = self.tmp / "limited"
         folder.mkdir()
