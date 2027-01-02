@@ -718,6 +718,21 @@ class WatchmanTestCase(unittest.TestCase):
 
         self.assertIn("text_snapshot", columns)
 
+    def test_existing_database_adds_event_acknowledgement_columns(self) -> None:
+        conn = sqlite3.connect(str(watchman.DB_FILE))
+        conn.execute(
+            "CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, "
+            "kind TEXT NOT NULL, level TEXT NOT NULL, message TEXT NOT NULL)"
+        )
+        conn.commit()
+        conn.close()
+        watchman._INITIALIZED_DBS.clear()
+
+        with watchman._db_session() as migrated:
+            columns = {row["name"] for row in migrated.execute("PRAGMA table_info(events)").fetchall()}
+
+        self.assertTrue({"event_key", "active", "acknowledged_at"}.issubset(columns))
+
     def test_database_sessions_close_and_errors_propagate(self) -> None:
         with watchman._db_session() as conn:
             conn.execute("SELECT 1")
@@ -730,6 +745,175 @@ class WatchmanTestCase(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 watchman.record_event("files", "info", "test", event_key="failed-write")
         self.assertNotIn("failed-write", watchman._ACTIVE_EVENT_KEYS)
+
+    def test_alert_acknowledgement_is_persisted_until_event_resolves(self) -> None:
+        watchman.record_event("files", "alert", "Changed file", event_key="file:/tmp:x.txt")
+        event = watchman.load_events(include_status=True)[0]
+        event_id = event["id"]
+
+        self.assertTrue(watchman.acknowledge_event(event_id))
+        self.assertFalse(watchman.acknowledge_event(event_id))
+        self.assertEqual(watchman.load_events(include_status=True)[0]["acknowledged_at"] is not None, True)
+
+        watchman.record_event("files", "alert", "Changed file again", event_key="file:/tmp:x.txt")
+        self.assertEqual(watchman.count_events(), 1)
+        watchman.clear_event_keys("file:/tmp:")
+        watchman.record_event("files", "alert", "Changed file again", event_key="file:/tmp:x.txt")
+
+        events = watchman.load_events(include_status=True)
+        self.assertEqual(len(events), 2)
+        self.assertFalse(events[0]["active"])
+        self.assertTrue(events[1]["active"])
+        self.assertIsNone(events[1]["acknowledged_at"])
+
+    def test_file_changes_send_one_grouped_notification_per_scan(self) -> None:
+        folder = self.tmp / "grouped"
+        folder.mkdir()
+        (folder / "modified.txt").write_text("before")
+        (folder / "deleted.txt").write_text("before")
+        with contextlib.redirect_stdout(io.StringIO()):
+            watchman.run_file_check(folder)
+
+        (folder / "modified.txt").write_text("after")
+        (folder / "added.txt").write_text("new")
+        (folder / "deleted.txt").unlink()
+        watchman.set_notifications_enabled(True)
+        with (
+            mock.patch.object(watchman, "send_notification", return_value=True) as notify,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            watchman.run_file_check(folder)
+
+        notify.assert_called_once()
+        self.assertIn("3", notify.call_args.args[1])
+
+    def test_baseline_reset_preview_reports_current_devices_and_file_baselines(self) -> None:
+        folder = self.tmp / "watched"
+        folder.mkdir()
+        watchman.save_devices({"aa:bb:cc:dd:ee:01": {"ip": "192.168.1.2", "hostname": ""}})
+        watchman.save_folder_baseline(
+            str(folder.resolve()),
+            {"tracked.txt": {"sha256": "digest", "size": 6, "mtime_ns": 10}},
+        )
+        current = {
+            "aa:bb:cc:dd:ee:01": {"ip": "192.168.1.3", "hostname": ""},
+            "aa:bb:cc:dd:ee:02": {"ip": "192.168.1.4", "hostname": ""},
+        }
+        with mock.patch.object(watchman, "read_arp_table", return_value=current):
+            preview = watchman.preview_baseline_reset([folder])
+
+        self.assertEqual(preview["network"]["known_devices"], 1)
+        self.assertEqual(preview["network"]["visible_devices"], 2)
+        self.assertEqual(preview["network"]["new_devices"], ["192.168.1.4 aa:bb:cc:dd:ee:02"])
+        self.assertEqual(preview["network"]["changed_ips"], ["aa:bb:cc:dd:ee:01: 192.168.1.2 -> 192.168.1.3"])
+        self.assertEqual(preview["files"][0]["previous_files"], 1)
+
+    def test_reset_baseline_cli_requires_confirmation_flag(self) -> None:
+        with (
+            mock.patch.object(watchman.sys, "argv", ["watchman.py", "--reset-baseline"]),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            watchman.main()
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_confirmed_json_baseline_reset_keeps_stdout_valid_json(self) -> None:
+        folder = self.tmp / "watched-cli"
+        folder.mkdir()
+        output = io.StringIO()
+        with (
+            mock.patch.object(
+                watchman.sys,
+                "argv",
+                [
+                    "watchman.py",
+                    "--files",
+                    "--dir",
+                    str(folder),
+                    "--reset-baseline",
+                    "--confirm-reset-baseline",
+                    "--json",
+                ],
+            ),
+            mock.patch.object(watchman, "run_file_checks", return_value=(0, 0, False)) as run_files,
+            mock.patch.object(watchman, "verify_baseline_integrity", return_value=[]),
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(watchman.main(), 0)
+
+        payload = json.loads(output.getvalue())
+        self.assertEqual(payload["baseline_reset_preview"]["files"][0]["folder"], str(folder.resolve()))
+        run_files.assert_called_once()
+        self.assertTrue(run_files.call_args.kwargs["reset"])
+
+    def test_json_baseline_preview_is_read_only(self) -> None:
+        folder = self.tmp / "preview-only"
+        folder.mkdir()
+        output = io.StringIO()
+        with (
+            mock.patch.object(
+                watchman.sys,
+                "argv",
+                ["watchman.py", "--files", "--dir", str(folder), "--preview-reset-baseline", "--json"],
+            ),
+            mock.patch.object(watchman, "run_file_checks") as run_files,
+            mock.patch.object(watchman, "verify_baseline_integrity", return_value=[]),
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(watchman.main(), 0)
+
+        payload = json.loads(output.getvalue())
+        self.assertIn("baseline_reset_preview", payload)
+        run_files.assert_not_called()
+
+    def test_linux_autostart_creates_and_removes_user_service(self) -> None:
+        service = self.tmp / "systemd" / "watchman.service"
+        expected_command = (
+            f"ExecStart={watchman.quote_systemd_argument(str(Path(watchman.sys.executable).resolve()))} "
+            f"{watchman.quote_systemd_argument(str((self.tmp / 'watchman.py').resolve()))} --watch 42"
+        )
+        with (
+            mock.patch.object(watchman.sys, "platform", "linux"),
+            mock.patch.object(watchman, "BASE_DIR", self.tmp),
+            mock.patch.object(watchman, "autostart_config_path", return_value=service),
+            mock.patch.object(watchman.subprocess, "run") as run,
+        ):
+            result = watchman.manage_autostart("install", 42)
+            self.assertIn(expected_command, service.read_text())
+            self.assertEqual(run.call_count, 2)
+            run.return_value = mock.Mock(returncode=0, stderr="", stdout="")
+            self.assertIn("entfernt", watchman.manage_autostart("remove"))
+
+        self.assertFalse(service.exists())
+        self.assertEqual(run.call_count, 4)
+        self.assertIn("installiert", result)
+
+    def test_macos_autostart_writes_launch_agent(self) -> None:
+        agent = self.tmp / "LaunchAgents" / "watchman.plist"
+        with (
+            mock.patch.object(watchman.sys, "platform", "darwin"),
+            mock.patch.object(watchman.sys, "executable", "/usr/bin/python3"),
+            mock.patch.object(watchman.os, "getuid", return_value=501, create=True),
+            mock.patch.object(watchman, "BASE_DIR", self.tmp),
+            mock.patch.object(watchman, "autostart_config_path", return_value=agent),
+            mock.patch.object(
+                watchman.subprocess,
+                "run",
+                side_effect=[
+                    mock.Mock(returncode=1, stderr="", stdout=""),
+                    mock.Mock(returncode=0, stderr="", stdout=""),
+                ],
+            ) as run,
+        ):
+            result = watchman.manage_autostart("install", 20)
+            payload = watchman.plistlib.loads(agent.read_bytes())
+
+        self.assertEqual(payload["Label"], "com.watchman.security-monitor")
+        self.assertEqual(payload["ProgramArguments"][-2:], ["--watch", "20"])
+        self.assertEqual(run.call_count, 2)
+        self.assertIn("installiert", result)
 
     def test_empty_folder_cache_ignore_and_persistent_alerts(self) -> None:
         d1 = self.tmp / "alpha"
@@ -990,6 +1174,15 @@ class WatchmanTestCase(unittest.TestCase):
         self.assertIn("-first line", output.getvalue())
         self.assertIn("+second line", output.getvalue())
 
+    def test_text_snapshots_normalize_windows_newlines(self) -> None:
+        path = self.tmp / "windows-newlines.txt"
+        path.write_bytes(b"first line\r\nsecond line\r")
+
+        digest, snapshot = watchman.hash_file(path, capture_text_snapshot=True)
+
+        self.assertIsNotNone(digest)
+        self.assertEqual(snapshot, "first line\nsecond line\n")
+
     def test_integrity_seal_detects_baseline_changes_and_can_be_reaccepted(self) -> None:
         folder = self.tmp / "sealed"
         folder.mkdir()
@@ -1036,15 +1229,21 @@ class WatchmanTestCase(unittest.TestCase):
         watchman.read_arp_table = lambda: {
             "aa:bb:cc:dd:ee:01": {"ip": "192.168.1.1", "hostname": "fritz.box"},
             "aa:bb:cc:dd:ee:02": {"ip": "192.168.1.42", "hostname": "guest"},
+            "aa:bb:cc:dd:ee:03": {"ip": "192.168.1.43", "hostname": "guest-two"},
         }
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(watchman.run_network_check(False), (2, 1))
-            self.assertEqual(watchman.run_network_check(False), (2, 1))
+        watchman.set_notifications_enabled(True)
+        with (
+            mock.patch.object(watchman, "send_notification", return_value=True) as notify,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(watchman.run_network_check(False), (3, 2))
+            self.assertEqual(watchman.run_network_check(False), (3, 2))
+        notify.assert_called_once()
         alerts = watchman.load_events(kind="network", alerts_only=True)
-        self.assertEqual(len(alerts), 1)
+        self.assertEqual(len(alerts), 2)
 
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(watchman.run_network_check(False, reset=True), (2, 0))
+            self.assertEqual(watchman.run_network_check(False, reset=True), (3, 0))
         self.assertEqual(watchman.load_devices()["aa:bb:cc:dd:ee:01"]["alias"], "Router")
 
     def test_settings_persistence_and_event_search(self) -> None:
@@ -1058,6 +1257,7 @@ class WatchmanTestCase(unittest.TestCase):
             "ignore_patterns": ["*.log", "*.tmp"],
             "max_files": 250,
             "notifications": True,
+            "event_watch": True,
         }
         watchman.save_settings(state)
         loaded = watchman.load_settings()
@@ -1070,6 +1270,7 @@ class WatchmanTestCase(unittest.TestCase):
         self.assertEqual(loaded["ignore_patterns"], ["*.log", "*.tmp"])
         self.assertEqual(loaded["max_files"], 250)
         self.assertTrue(loaded["notifications"])
+        self.assertTrue(loaded["event_watch"])
 
         watchman.record_event("network", "alert", "New device: RouterGuest")
         watchman.record_event("files", "warn", "File modified: notes.md")
