@@ -12,7 +12,13 @@ An interactive, zero-dependency Python security watcher (bilingual **English / D
 
 ### Quick Install (macOS)
 
-With Homebrew installed, this command installs Python and Git, clones the repository, and starts Watchman:
+If Homebrew is not installed yet, you can optionally install it first with the official installer:
+
+```bash
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+```
+
+Then this command installs Python and Git, clones the repository, and starts Watchman:
 
 ```bash
 brew install python git && git clone https://github.com/DonChubio/Watchman.git && cd Watchman/watchman-feature && python3 watchman.py
