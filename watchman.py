@@ -2039,6 +2039,7 @@ def scan_folder(
     previous: dict[str, dict[str, int | str]] | None = None,
     max_files: int = MAX_FILES,
     ignore_patterns: tuple[str, ...] | list[str] = (),
+    progress_callback: Callable[[int], None] | None = None,
 ) -> tuple[dict[str, dict[str, int | str]], bool, dict[str, float | int]]:
     """Scannt einen Ordner; überspringt SHA-256, wenn Größe & mtime_ns unverändert sind."""
     if max_files < 1:
@@ -2086,6 +2087,8 @@ def scan_folder(
                     "mtime_ns": stat.st_mtime_ns,
                 }
                 cached += 1
+                if progress_callback is not None:
+                    progress_callback(len(entries))
             else:
                 digest = sha256_file(full_path)
                 if digest is None:
@@ -2096,6 +2099,8 @@ def scan_folder(
                     "mtime_ns": stat.st_mtime_ns,
                 }
                 hashed += 1
+                if progress_callback is not None:
+                    progress_callback(len(entries))
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     return entries, truncated, {"hashed": hashed, "cached": cached, "ignored": ignored, "elapsed_ms": elapsed_ms}
@@ -2129,6 +2134,35 @@ def play_file_list_sweep(skipped_count: int) -> None:
         sys.stdout.flush()
 
 
+def make_file_scan_progress() -> Callable[[int], None]:
+    started_at = time.monotonic()
+    last_frame = -1
+
+    def update(scanned: int) -> None:
+        nonlocal last_frame
+        if not sys.stdout.isatty():
+            return
+        elapsed = time.monotonic() - started_at
+        if elapsed < 0.35:
+            return
+        frame = int(elapsed / 0.08)
+        if frame == last_frame:
+            return
+        last_frame = frame
+        flame = "".join(
+            style(
+                FIRE_GLYPHS[1 + ((frame + offset) % (len(FIRE_GLYPHS) - 1))],
+                _fire_ansi((frame + offset) % len(FIRE_PALETTE)),
+            )
+            for offset in range(5)
+        )
+        message = tr("Dateisuche läuft", "Scanning files")
+        sys.stdout.write(f"\r\033[2K  {flame}  {message} · {scanned}")
+        sys.stdout.flush()
+
+    return update
+
+
 def run_file_check(
     folder: Path,
     reset: bool = False,
@@ -2136,6 +2170,7 @@ def run_file_check(
     ignore_patterns: tuple[str, ...] | list[str] = (),
     quiet: bool = False,
     skip_large_file_list: Callable[[int], bool] | None = None,
+    scan_progress: Callable[[int], None] | None = None,
 ) -> tuple[int, int, bool]:
     """Führt den Datei-Check aus. Rückgabe: (geprüfte Dateien, Änderungen gesamt)."""
     if not quiet:
@@ -2152,12 +2187,18 @@ def run_file_check(
     folder_key = str(folder.resolve())
     previous = None if reset else load_folder_baseline(folder_key)
 
-    current, truncated, stats = scan_folder(
-        folder,
-        previous=previous,
-        max_files=max_files,
-        ignore_patterns=ignore_patterns,
-    )
+    try:
+        current, truncated, stats = scan_folder(
+            folder,
+            previous=previous,
+            max_files=max_files,
+            ignore_patterns=ignore_patterns,
+            progress_callback=scan_progress,
+        )
+    finally:
+        if scan_progress is not None and sys.stdout.isatty():
+            sys.stdout.write("\r\033[2K")
+            sys.stdout.flush()
     if truncated:
         print(style(tr(f"  Hinweis: Begrenzt auf die ersten {max_files} Dateien.", f"  Note: Limited to the first {max_files} files."), GOLD))
 
@@ -2274,6 +2315,7 @@ def run_file_checks(
     ignore_patterns: tuple[str, ...] | list[str] = (),
     quiet: bool = False,
     skip_large_file_list: Callable[[int], bool] | None = None,
+    scan_progress: Callable[[int], None] | None = None,
 ) -> tuple[int, int, bool]:
     """Prüft alle überwachten Ordner nacheinander."""
     total_files = 0
@@ -2287,6 +2329,7 @@ def run_file_checks(
             ignore_patterns=ignore_patterns,
             quiet=quiet,
             skip_large_file_list=skip_large_file_list,
+            scan_progress=scan_progress,
         )
         total_files += files_count
         total_changes += changes_count
@@ -2466,6 +2509,82 @@ def resolve_nav_key(key: str | None, current_page: str) -> str | None:
     return KEY_TO_PAGE.get(key)
 
 
+def list_child_directories(folder: Path) -> tuple[list[Path], str | None]:
+    try:
+        directories = [entry for entry in folder.iterdir() if entry.is_dir()]
+    except OSError as error:
+        return [], str(error)
+    return sorted(directories, key=lambda entry: entry.name.casefold()), None
+
+
+def browse_for_folder(start_dir: Path | None = None, nav_page: str = "files") -> Path | None:
+    current = (start_dir or Path.home()).expanduser().resolve()
+    selected_index = 0
+    visible_rows = 14
+    while True:
+        directories, error = list_child_directories(current)
+        if directories:
+            selected_index = min(selected_index, len(directories) - 1)
+        else:
+            selected_index = 0
+
+        clear_screen()
+        draw_nav_bar(nav_page)
+        draw_header(tr("DATEIBROWSER", "FILE BROWSER"), tr("Ordner auswählen", "Select a folder"))
+        print(f"  {style(tr('Aktueller Ordner', 'Current folder') + ':', DIM)} {current}")
+        if error:
+            print(style(tr(f"  Ordner kann nicht gelesen werden: {error}", f"  Cannot read folder: {error}"), RED))
+        elif not directories:
+            print(style(f"  {tr('Keine Unterordner vorhanden.', 'No subfolders found.')}", DIM))
+        else:
+            visible_start = max(
+                0,
+                min(
+                    selected_index - visible_rows // 2,
+                    len(directories) - visible_rows,
+                ),
+            )
+            visible = directories[visible_start : visible_start + visible_rows]
+            for offset, directory in enumerate(visible):
+                index = visible_start + offset
+                pointer = style("▸", CYAN) if index == selected_index else " "
+                print(f"  {pointer} {directory.name}/")
+            if len(directories) > visible_rows:
+                print(
+                    style(
+                        tr(
+                            f"  Ordner {visible_start + 1}–{visible_start + len(visible)} von {len(directories)}",
+                            f"  Folders {visible_start + 1}–{visible_start + len(visible)} of {len(directories)}",
+                        ),
+                        DIM,
+                    )
+                )
+
+        print()
+        print(
+            f"  {style('[↑/↓]', CYAN)} {tr('Auswahl', 'Select')}   "
+            f"{style('[Enter]', CYAN)} {tr('Öffnen', 'Open')}   "
+            f"{style('[P]', GOLD)} {tr('Übergeordnet', 'Parent')}   "
+            f"{style('[A]', GREEN)} {tr('Diesen Ordner hinzufügen', 'Add this folder')}   "
+            f"{style('[Q]', DIM)} {tr('Abbrechen', 'Cancel')}"
+        )
+        key = read_key()
+        if key in ("ctrl_c", "esc", "q", "0"):
+            return None
+        if key == "a":
+            return current if current.is_dir() else None
+        if key in ("p", "left", "backspace"):
+            current = current.parent
+            selected_index = 0
+        elif key == "up" and directories:
+            selected_index = (selected_index - 1) % len(directories)
+        elif key == "down" and directories:
+            selected_index = (selected_index + 1) % len(directories)
+        elif key == "enter" and directories:
+            current = directories[selected_index]
+            selected_index = 0
+
+
 def prompt_watch_dirs(state: dict) -> None:
     """Verwaltet die Liste mehrerer überwachter Ordner."""
     while True:
@@ -2487,19 +2606,10 @@ def prompt_watch_dirs(state: dict) -> None:
         if key in ("ctrl_c", "enter", "esc", "0", "q"):
             return
         if key == "+":
-            try:
-                raw = input(style(tr("\n  ╰─▸ Ordnerpfad hinzufügen (leer = abbrechen): ", "\n  ╰─▸ Folder path to add (blank = cancel): "), CYAN)).strip()
-            except (EOFError, KeyboardInterrupt):
-                return
-            if raw:
-                candidate = Path(raw).expanduser().resolve()
-                if candidate.is_dir():
-                    if candidate not in folders:
-                        folders.append(candidate)
-                        record_event("files", "info", tr(f"Ordner hinzugefügt: {candidate}", f"Folder added: {candidate}"))
-                else:
-                    print(style(tr(f"  Ordner nicht gefunden: {candidate}", f"  Folder not found: {candidate}"), RED))
-                    wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
+            candidate = browse_for_folder(nav_page="files")
+            if candidate is not None and candidate not in folders:
+                folders.append(candidate)
+                record_event("files", "info", tr(f"Ordner hinzugefügt: {candidate}", f"Folder added: {candidate}"))
         elif key == "-":
             if len(folders) <= 1:
                 print(style(tr("\n  Mindestens ein überwachter Ordner muss bleiben.", "\n  At least one watched folder must remain."), GOLD))
@@ -2522,17 +2632,9 @@ def prompt_watch_dirs(state: dict) -> None:
                     print(style(tr("  Bitte eine gültige Nummer eingeben.", "  Please enter a valid number."), GOLD))
                     wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
         elif key == "e":
-            try:
-                raw = input(style(tr("\n  ╰─▸ Neuer einzelner Ordnerpfad (leer = abbrechen): ", "\n  ╰─▸ New single folder path (blank = cancel): "), CYAN)).strip()
-            except (EOFError, KeyboardInterrupt):
-                return
-            if raw:
-                candidate = Path(raw).expanduser().resolve()
-                if candidate.is_dir():
-                    state["watch_dirs"] = [candidate]
-                else:
-                    print(style(tr(f"  Ordner nicht gefunden: {candidate}", f"  Folder not found: {candidate}"), RED))
-                    wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
+            candidate = browse_for_folder(nav_page="files")
+            if candidate is not None:
+                state["watch_dirs"] = [candidate]
 
 
 def prompt_protected_dirs(state: dict) -> None:
@@ -2554,23 +2656,9 @@ def prompt_protected_dirs(state: dict) -> None:
         if key in ("ctrl_c", "enter", "esc", "q", "0"):
             return
         if key == "+":
-            try:
-                raw = input(
-                    style(
-                        tr("\n  ╰─▸ Ordnerpfad hinzufügen (leer = abbrechen): ", "\n  ╰─▸ Folder path to add (blank = cancel): "),
-                        CYAN,
-                    )
-                ).strip()
-            except (EOFError, KeyboardInterrupt):
-                return
-            if raw:
-                candidate = Path(raw).expanduser().resolve()
-                if candidate.is_dir():
-                    if candidate not in folders:
-                        folders.append(candidate)
-                else:
-                    print(style(tr(f"  Ordner nicht gefunden: {candidate}", f"  Folder not found: {candidate}"), RED))
-                    wait_for_enter(tr("Enter für Weiter...", "Press Enter to continue..."))
+            candidate = browse_for_folder(nav_page="settings")
+            if candidate is not None and candidate not in folders:
+                folders.append(candidate)
         elif key == "-":
             try:
                 raw = input(
@@ -2904,6 +2992,7 @@ def files_screen(state: dict) -> str:
             max_files=state["max_files"],
             ignore_patterns=state["ignore_patterns"],
             skip_large_file_list=prompt_skip_file_list,
+            scan_progress=make_file_scan_progress(),
         )
         reset_next = False
 
@@ -2950,6 +3039,7 @@ def full_check_screen(state: dict) -> str:
             max_files=state["max_files"],
             ignore_patterns=state["ignore_patterns"],
             skip_large_file_list=prompt_skip_file_list,
+            scan_progress=make_file_scan_progress(),
         )
 
         ping_val = tr("EIN", "ON") if state["ping_subnet"] else tr("AUS", "OFF")
@@ -3010,6 +3100,7 @@ def run_live_watch(state: dict, interactive: bool = False) -> str:
                     max_files=state["max_files"],
                     ignore_patterns=state["ignore_patterns"],
                     quiet=True,
+                    scan_progress=make_file_scan_progress() if interactive else None,
                 )
                 next_file_check = time.monotonic() + LIVE_FILE_CHECK_INTERVAL
 
@@ -3137,6 +3228,7 @@ def settings_screen(state: dict) -> str:
                 reset=True,
                 max_files=state["max_files"],
                 ignore_patterns=state["ignore_patterns"],
+                scan_progress=make_file_scan_progress(),
             )
             wait_for_enter(tr("Enter für zurück zu den Einstellungen...", "Press Enter to return to settings..."))
         elif key == "b":
