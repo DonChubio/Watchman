@@ -24,6 +24,7 @@ import io
 import ipaddress
 import json
 import os
+import plistlib
 import random
 import re
 import select
@@ -65,6 +66,8 @@ MAX_EVENTS = 500
 MAX_NETWORK_SCANS = 5_000
 MAX_PING_SWEEP_HOSTS = 254
 MAX_PROTECTED_FOLDER_ENTRIES = 10_000
+MAX_STARTUP_ITEMS = 2_000
+LIVE_FILE_CHECK_INTERVAL = 2
 
 
 SecurityStatus = Literal["ok", "needs_attention", "unknown", "unsupported"]
@@ -783,6 +786,31 @@ def record_event(kind: str, level: str, message: str, event_key: str | None = No
     if level in ("alert", "warn"):
         title = tr("Watchman Alarm", "Watchman Alert") if level == "alert" else tr("Watchman Hinweis", "Watchman Warning")
         send_notification(title, message)
+
+
+def record_security_audit(report: SecurityAuditReport) -> None:
+    findings = [check for check in report["checks"] if check["status"] != "ok"]
+    if not findings:
+        count = len(report["checks"])
+        record_event(
+            "security",
+            "info",
+            tr(
+                f"Sicherheitsprüfung abgeschlossen: {count} Prüfung(en) ohne Befund.",
+                f"Security audit completed: {count} check(s) with no findings.",
+            ),
+        )
+        return
+    for check in findings:
+        level = "alert" if check["status"] == "needs_attention" else "warn"
+        record_event(
+            "security",
+            level,
+            tr(
+                f"{check['label']}: {check['status']} — {check['detail']}",
+                f"{check['label']}: {check['status']} — {check['detail']}",
+            ),
+        )
 
 
 def clear_event_keys(prefix: str) -> None:
@@ -1518,7 +1546,236 @@ def audit_protected_directory(raw_path: str) -> SecurityCheck:
     }
 
 
-def run_security_posture_check(protected_dirs: list[str] | None = None) -> SecurityAuditReport:
+def collect_startup_inventory(
+    startup_directories: list[Path] | None = None,
+) -> tuple[dict[str, dict[str, str]], list[str]]:
+    directories = startup_directories
+    if directories is None:
+        directories = [
+            Path.home() / "Library" / "LaunchAgents",
+            Path("/Library/LaunchAgents"),
+            Path("/Library/LaunchDaemons"),
+            Path("/System/Library/LaunchAgents"),
+            Path("/System/Library/LaunchDaemons"),
+        ]
+    inventory: dict[str, dict[str, str]] = {}
+    errors: list[str] = []
+
+    for directory in directories:
+        try:
+            paths = sorted(directory.iterdir(), key=lambda item: item.name.casefold())
+        except FileNotFoundError:
+            continue
+        except OSError:
+            errors.append(str(directory))
+            continue
+        for path in paths:
+            if path.suffix.casefold() != ".plist":
+                continue
+            if len(inventory) >= MAX_STARTUP_ITEMS:
+                errors.append("startup inventory entry limit reached")
+                break
+            try:
+                file_stat = path.lstat()
+                if stat.S_ISLNK(file_stat.st_mode):
+                    errors.append(str(path))
+                    continue
+                if not stat.S_ISREG(file_stat.st_mode):
+                    continue
+                content = path.read_bytes()
+            except OSError:
+                errors.append(str(path))
+                continue
+
+            label = str(path)
+            try:
+                plist_data = plistlib.loads(content)
+            except (plistlib.InvalidFileException, ValueError, TypeError):
+                label = tr(f"Ungültige plist: {path}", f"Invalid plist: {path}")
+            else:
+                if isinstance(plist_data, dict):
+                    configured_label = plist_data.get("Label")
+                    if isinstance(configured_label, str) and configured_label.strip():
+                        label = f"{configured_label.strip()} ({path})"
+            key = f"launchd:{path}"
+            inventory[key] = {
+                "fingerprint": hashlib.sha256(content).hexdigest(),
+                "label": label,
+            }
+
+    try:
+        result = subprocess.run(
+            ["/usr/bin/sfltool", "dumpbtm"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        errors.append("login items unavailable")
+    else:
+        if result.returncode != 0:
+            errors.append("login items unavailable")
+        else:
+            login_item_entries = 0
+            output = result.stdout or ""
+            for line in output.splitlines():
+                match = re.match(r"^\s*(?:URL|Path):\s*(.*?)\s*$", line, re.IGNORECASE)
+                if not match or not match.group(1):
+                    continue
+                login_item_entries += 1
+                value = match.group(1)
+                key = f"login:{value}"
+                label = value
+                inventory.setdefault(
+                    key,
+                    {
+                        "fingerprint": hashlib.sha256(value.encode("utf-8")).hexdigest(),
+                        "label": label,
+                    },
+                )
+                if len(inventory) > MAX_STARTUP_ITEMS:
+                    errors.append("startup inventory entry limit reached")
+                    break
+            if output.strip() and not login_item_entries:
+                errors.append("login item output format unsupported")
+
+    return inventory, errors
+
+
+def audit_startup_items(reset_baseline: bool = False) -> SecurityCheck:
+    inventory, errors = collect_startup_inventory()
+    baseline_key = "startup_item_baseline"
+    label = tr("Anmeldeobjekte und LaunchAgents", "Login items and LaunchAgents")
+    recommendation = tr(
+        "Neue oder geänderte Einträge prüfen; nur nach eigener Prüfung die Baseline mit --reset-startup-baseline neu setzen.",
+        "Review new or changed entries; reset the baseline with --reset-startup-baseline only after reviewing them.",
+    )
+
+    with _db_session() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (baseline_key,)).fetchone()
+        if row is not None and not reset_baseline:
+            try:
+                saved_baseline = json.loads(row["value"])
+            except (TypeError, json.JSONDecodeError):
+                saved_baseline = None
+            if not isinstance(saved_baseline, dict) or any(
+                not isinstance(key, str)
+                or not isinstance(value, dict)
+                or not isinstance(value.get("fingerprint"), str)
+                or not isinstance(value.get("label"), str)
+                for key, value in saved_baseline.items()
+            ):
+                return {
+                    "id": "startup_items",
+                    "label": label,
+                    "status": "unknown",
+                    "detail": tr(
+                        "Gespeicherte Startobjekt-Baseline ist ungültig und wurde nicht überschrieben.",
+                        "Saved startup-item baseline is invalid and was not overwritten.",
+                    ),
+                    "recommendation": "--reset-startup-baseline",
+                }
+        else:
+            saved_baseline = None
+
+        if errors:
+            error_note = tr(
+                f"Inventar unvollständig; {len(errors)} Bereich(e) nicht lesbar oder nicht verfügbar.",
+                f"Inventory incomplete; {len(errors)} area(s) unreadable or unavailable.",
+            )
+        else:
+            error_note = ""
+
+        if saved_baseline is None or reset_baseline:
+            if not errors:
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                    (baseline_key, json.dumps(inventory, ensure_ascii=False)),
+                )
+            sample = ", ".join(sorted(item["label"] for item in inventory.values())[:20])
+            if len(inventory) > 20:
+                sample += tr(f", +{len(inventory) - 20} weitere", f", +{len(inventory) - 20} more")
+            detail = tr(
+                f"{len(inventory)} Eintrag/Einträge gefunden. Bestand: {sample or 'keine'}.",
+                f"Found {len(inventory)} item(s). Inventory: {sample or 'none'}.",
+            )
+            if errors:
+                detail += f" {error_note}"
+                detail += tr(
+                    " Baseline nicht gespeichert oder ersetzt.",
+                    " Baseline was not saved or replaced.",
+                )
+            else:
+                detail += tr(
+                    " Baseline lokal gespeichert; Einträge bitte prüfen.",
+                    " Baseline saved locally; review the listed items.",
+                )
+            return {
+                "id": "startup_items",
+                "label": label,
+                "status": "unknown",
+                "detail": detail,
+                "recommendation": recommendation,
+            }
+
+        previous = saved_baseline
+        new_items = sorted(set(inventory) - set(previous))
+        removed_items = [] if errors else sorted(set(previous) - set(inventory))
+        changed_items = sorted(
+            key
+            for key in set(inventory) & set(previous)
+            if inventory[key]["fingerprint"] != previous[key]["fingerprint"]
+        )
+        changed_keys = new_items + changed_items + removed_items
+        if not errors and not changed_keys:
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                (baseline_key, json.dumps(inventory, ensure_ascii=False)),
+            )
+
+    if changed_keys:
+        status: SecurityStatus = "needs_attention"
+        changed_labels = [
+            inventory.get(key, previous.get(key, {})).get("label", key)
+            for key in changed_keys[:5]
+        ]
+        detail = tr(
+            f"Startobjekt-Inventar geändert: {len(new_items)} neu, {len(changed_items)} geändert, {len(removed_items)} entfernt. "
+            f"Beispiele: {', '.join(changed_labels)}.",
+            f"Startup inventory changed: {len(new_items)} added, {len(changed_items)} changed, {len(removed_items)} removed. "
+            f"Examples: {', '.join(changed_labels)}.",
+        )
+        if len(changed_keys) > 5:
+            detail += tr(f" +{len(changed_keys) - 5} weitere.", f" +{len(changed_keys) - 5} more.")
+    elif errors:
+        status = "unknown"
+        detail = tr(
+            f"{len(inventory)} Startobjekt(e) erfasst. {error_note}",
+            f"Recorded {len(inventory)} startup item(s). {error_note}",
+        )
+    else:
+        status = "ok"
+        detail = tr(
+            f"Keine Änderungen am Inventar ({len(inventory)} Eintrag/Einträge).",
+            f"No inventory changes ({len(inventory)} item(s)).",
+        )
+    if errors and changed_keys:
+        detail += f" {error_note}"
+    return {
+        "id": "startup_items",
+        "label": label,
+        "status": status,
+        "detail": detail,
+        "recommendation": recommendation if status != "ok" else "",
+    }
+
+
+def run_security_posture_check(
+    protected_dirs: list[str] | None = None,
+    include_startup_items: bool = False,
+    reset_startup_baseline: bool = False,
+) -> SecurityAuditReport:
     checked_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     check_definitions = (
         (
@@ -1639,6 +1896,23 @@ def run_security_posture_check(protected_dirs: list[str] | None = None) -> Secur
                     "status": status,
                     "detail": detail,
                     "recommendation": recommendation if status != "ok" else "",
+                }
+            )
+
+    if include_startup_items:
+        if sys.platform == "darwin":
+            checks.append(audit_startup_items(reset_baseline=reset_startup_baseline))
+        else:
+            checks.append(
+                {
+                    "id": "startup_items",
+                    "label": tr("Anmeldeobjekte und LaunchAgents", "Login items and LaunchAgents"),
+                    "status": "unsupported",
+                    "detail": tr(
+                        "Diese Startobjekt-Prüfung wird derzeit nur unter macOS unterstützt.",
+                        "This startup-item check is currently supported on macOS only.",
+                    ),
+                    "recommendation": "",
                 }
             )
 
@@ -1789,13 +2063,15 @@ def run_file_check(
     reset: bool = False,
     max_files: int = MAX_FILES,
     ignore_patterns: tuple[str, ...] | list[str] = (),
+    quiet: bool = False,
 ) -> tuple[int, int, bool]:
     """Führt den Datei-Check aus. Rückgabe: (geprüfte Dateien, Änderungen gesamt)."""
-    print(style(tr("╭─ DATEIÄNDERUNGS-TRACKER ─────────────────────────────", "╭─ FILE INTEGRITY TRACKER ─────────────────────────────"), CYAN))
-    print(f"{style('│', CYAN)} {tr('Ordner', 'Folder')}: {style(str(folder), BOLD)}")
-    if ignore_patterns:
-        print(f"{style('│', CYAN)} {style(tr('Ignoriert', 'Ignored') + ': ' + ', '.join(ignore_patterns), DIM)}")
-    print(style("╰──────────────────────────────────────────────────────", CYAN))
+    if not quiet:
+        print(style(tr("╭─ DATEIÄNDERUNGS-TRACKER ─────────────────────────────", "╭─ FILE INTEGRITY TRACKER ─────────────────────────────"), CYAN))
+        print(f"{style('│', CYAN)} {tr('Ordner', 'Folder')}: {style(str(folder), BOLD)}")
+        if ignore_patterns:
+            print(f"{style('│', CYAN)} {style(tr('Ignoriert', 'Ignored') + ': ' + ', '.join(ignore_patterns), DIM)}")
+        print(style("╰──────────────────────────────────────────────────────", CYAN))
 
     if not folder.exists() or not folder.is_dir():
         print(style(tr(f"  Fehler: Ordner '{folder}' existiert nicht.", f"  Error: Folder '{folder}' does not exist.") + "\n", RED))
@@ -1816,15 +2092,16 @@ def run_file_check(
     ignored_note = (
         f" · {stats['ignored']} {tr('ignoriert', 'ignored')}" if stats["ignored"] else ""
     )
-    print(
-        style(
-            tr(
-                f"  Tempo: {stats['cached']} per Cache, {stats['hashed']} neu gehasht{ignored_note} ({stats['elapsed_ms']:.1f} ms)",
-                f"  Speed: {stats['cached']} cached, {stats['hashed']} hashed{ignored_note} ({stats['elapsed_ms']:.1f} ms)",
-            ),
-            DIM,
+    if not quiet:
+        print(
+            style(
+                tr(
+                    f"  Tempo: {stats['cached']} per Cache, {stats['hashed']} neu gehasht{ignored_note} ({stats['elapsed_ms']:.1f} ms)",
+                    f"  Speed: {stats['cached']} cached, {stats['hashed']} hashed{ignored_note} ({stats['elapsed_ms']:.1f} ms)",
+                ),
+                DIM,
+            )
         )
-    )
 
     if truncated:
         print(
@@ -1842,9 +2119,11 @@ def run_file_check(
     if previous is None:
         clear_event_keys(f"file:{folder_key}:")
         save_folder_baseline(folder_key, current)
-        print(f"  {style('✓', GREEN)} {tr(f'Vergleichsstand erstellt: {len(current)} Datei(en) erfasst.', f'Baseline created: {len(current)} file(s) tracked.')}")
+        if not quiet:
+            print(f"  {style('✓', GREEN)} {tr(f'Vergleichsstand erstellt: {len(current)} Datei(en) erfasst.', f'Baseline created: {len(current)} file(s) tracked.')}")
         record_event("files", "info", tr(f"Datei-Basis erstellt ({folder.name}: {len(current)} Dateien)", f"File baseline created ({folder.name}: {len(current)} files)"))
-        print(style(f"  {tr('Gespeichert in', 'Saved to')}: {DB_FILE.name}\n", DIM))
+        if not quiet:
+            print(style(f"  {tr('Gespeichert in', 'Saved to')}: {DB_FILE.name}\n", DIM))
         return (len(current), 0, False)
 
     modified = sorted(
@@ -1864,8 +2143,9 @@ def run_file_check(
             _ACTIVE_EVENT_KEYS.discard(key)
 
     if changes == 0:
-        print(f"  {style('✓', GREEN)} {tr(f'Keine Änderungen – alle {len(current)} Datei(en) sind unverändert.', f'No changes – all {len(current)} file(s) are unchanged.')}")
-        print(style(f"  {tr('Vergleichsstand', 'Baseline')}: {DB_FILE.name}\n", DIM))
+        if not quiet:
+            print(f"  {style('✓', GREEN)} {tr(f'Keine Änderungen – alle {len(current)} Datei(en) sind unverändert.', f'No changes – all {len(current)} file(s) are unchanged.')}")
+            print(style(f"  {tr('Vergleichsstand', 'Baseline')}: {DB_FILE.name}\n", DIM))
     else:
         for path in modified:
             print(f"  {style('┃', RED)} {style(tr('[GEÄNDERT!]', '[MODIFIED!]'), RED)} {path}")
@@ -1901,6 +2181,7 @@ def run_file_checks(
     reset: bool = False,
     max_files: int = MAX_FILES,
     ignore_patterns: tuple[str, ...] | list[str] = (),
+    quiet: bool = False,
 ) -> tuple[int, int, bool]:
     """Prüft alle überwachten Ordner nacheinander."""
     total_files = 0
@@ -1912,6 +2193,7 @@ def run_file_checks(
             reset=reset,
             max_files=max_files,
             ignore_patterns=ignore_patterns,
+            quiet=quiet,
         )
         total_files += files_count
         total_changes += changes_count
@@ -2302,7 +2584,7 @@ def prompt_network_target(state: dict) -> None:
 
 def prompt_interval(state: dict) -> None:
     try:
-        raw = input(style(tr("\n  ╰─▸ Intervall in Sekunden (min. 5): ", "\n  ╰─▸ Interval in seconds (min. 5): "), CYAN)).strip()
+        raw = input(style(tr("\n  ╰─▸ Netzwerkintervall in Sekunden (min. 5): ", "\n  ╰─▸ Network interval in seconds (min. 5): "), CYAN)).strip()
     except (EOFError, KeyboardInterrupt):
         return
     if not raw:
@@ -2431,7 +2713,11 @@ def main_menu_screen(state: dict) -> str:
         clear_screen()
         draw_nav_bar("menu")
         ping_status = tr("Ping EIN", "Ping ON") if state["ping_subnet"] else tr("nur ARP", "ARP only")
-        draw_header(tr("HAUPTMENÜ", "MAIN MENU"), f"{format_watch_dirs_summary(state['watch_dirs'])} · {ping_status} · Live: {state['interval']}s")
+        draw_header(
+            tr("HAUPTMENÜ", "MAIN MENU"),
+            f"{format_watch_dirs_summary(state['watch_dirs'])} · {ping_status} · "
+            f"{tr('Netz', 'Network')}: {state['interval']}s · {tr('Dateien', 'Files')}: {LIVE_FILE_CHECK_INTERVAL}s",
+        )
         print(f"  {style('[1]', CYAN)} {tr('Heimnetz-Check         ', 'Network Check          ')}{style(tr('→ Geräte, Spitznamen & neue IPs', '→ Devices, aliases & new IPs'), DIM)}")
         print(f"  {style('[2]', CYAN)} {tr('Datei-Tracker          ', 'File Tracker           ')}{style(tr('→ Geänderte/neue/gelöschte Dateien', '→ Modified/new/deleted files'), DIM)}")
         print(f"  {style('[3]', CYAN)} {tr('Komplett-Check         ', 'Full Check             ')}{style(tr('→ Beide Checks zusammen', '→ Both checks together'), DIM)}")
@@ -2580,37 +2866,62 @@ def full_check_screen(state: dict) -> str:
 def run_live_watch(state: dict, interactive: bool = False) -> str:
     """Dauerüberwachung auf eigenem Bildschirm – mit direktem Seitenwechsel."""
     round_num = 0
+    next_network_check = 0.0
+    next_file_check = 0.0
     try:
         while True:
-            round_num += 1
-            interval = state["interval"]
-            clear_screen()
+            interval = max(1, int(state["interval"]))
             if interactive:
+                clear_screen()
                 draw_nav_bar("live")
-            now = datetime.now().strftime("%H:%M:%S")
-            draw_header(tr("LIVE-ÜBERWACHUNG", "LIVE WATCH"), f"{tr('Runde', 'Round')} {round_num} · {now} · {tr('alle', 'every')} {interval}s")
-            run_network_check(
-                ping_subnet=state["ping_subnet"],
-                network_target_mode=state["network_target_mode"],
-                network_target_value=state["network_target_value"],
-            )
-            run_file_checks(
-                state["watch_dirs"],
-                max_files=state["max_files"],
-                ignore_patterns=state["ignore_patterns"],
-            )
+            now = time.monotonic()
+            if interactive:
+                clock = datetime.now().strftime("%H:%M:%S")
+                display_round = round_num + int(now >= next_network_check)
+                draw_header(
+                    tr("LIVE-ÜBERWACHUNG", "LIVE WATCH"),
+                    f"{tr('Netzwerk-Runde', 'Network round')} {display_round} · {clock} · "
+                    f"{tr('Dateien', 'Files')} {LIVE_FILE_CHECK_INTERVAL}s",
+                )
+            if now >= next_network_check:
+                round_num += 1
+                run_network_check(
+                    ping_subnet=state["ping_subnet"],
+                    network_target_mode=state["network_target_mode"],
+                    network_target_value=state["network_target_value"],
+                )
+                next_network_check = time.monotonic() + interval
+            if now >= next_file_check:
+                run_file_checks(
+                    state["watch_dirs"],
+                    max_files=state["max_files"],
+                    ignore_patterns=state["ignore_patterns"],
+                    quiet=True,
+                )
+                next_file_check = time.monotonic() + LIVE_FILE_CHECK_INTERVAL
 
             if not interactive:
-                print(style(tr(f"  Nächster Check in {interval} Sekunden... (Strg+C zum Beenden)", f"  Next check in {interval} seconds... (Ctrl+C to stop)"), DIM))
-                time.sleep(interval)
+                print(
+                    style(
+                        tr(
+                            f"  Dateiänderungen alle {LIVE_FILE_CHECK_INTERVAL}s; Netzwerk alle {interval}s. (Strg+C zum Beenden)",
+                            f"  File changes every {LIVE_FILE_CHECK_INTERVAL}s; network every {interval}s. (Ctrl+C to stop)",
+                        ),
+                        DIM,
+                    )
+                )
+                delay = min(next_file_check, next_network_check) - time.monotonic()
+                time.sleep(max(0.05, delay))
                 continue
 
             ping_val = tr("EIN", "ON") if state["ping_subnet"] else tr("AUS", "OFF")
             ping_btn = style("[P]", CYAN) + f" Ping: {ping_val}"
             print_page_footer(
-                f"{style('[R]', GREEN)} {tr('Sofort scannen', 'Scan now')}   {ping_btn}   {style('[I]', CYAN)} {tr('Intervall', 'Interval')} ({interval}s)"
+                f"{style('[R]', GREEN)} {tr('Sofort scannen', 'Scan now')}   {ping_btn}   "
+                f"{style('[I]', CYAN)} {tr('Netzwerkintervall', 'Network interval')} ({interval}s)   "
+                f"{tr('Dateien', 'Files')} ({LIVE_FILE_CHECK_INTERVAL}s)"
             )
-            deadline = time.monotonic() + interval
+            deadline = min(next_file_check, next_network_check)
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -2621,12 +2932,16 @@ def run_live_watch(state: dict, interactive: bool = False) -> str:
                 if key == "ctrl_c":
                     return "menu"
                 if key == "r":
+                    next_file_check = 0.0
+                    next_network_check = 0.0
                     break
                 if key == "p":
                     state["ping_subnet"] = not state["ping_subnet"]
+                    next_network_check = 0.0
                     break
                 if key == "i":
                     prompt_interval(state)
+                    next_network_check = 0.0
                     break
                 target = resolve_nav_key(key, "live")
                 if target and target != "live":
@@ -2651,7 +2966,7 @@ def settings_screen(state: dict) -> str:
         print(f"  {style('[C]', CYAN)} {tr('Geschützte Ordner', 'Protected folders')} ({len(state['protected_dirs'])})")
         print(f"  {style('[P]', CYAN)} {tr('Ping-Sweep umschalten       ', 'Toggle ping sweep           ')}{ping_label}")
         print(f"  {style('[N]', CYAN)} {tr('Netzwerkziel ändern         ', 'Change network target       ')}{style(format_network_target(state), BOLD)}")
-        print(f"  {style('[I]', CYAN)} {tr('Live-Intervall ändern       ', 'Change live interval        ')}{style(str(state['interval']) + tr(' Sek.', ' sec'), BOLD)}")
+        print(f"  {style('[I]', CYAN)} {tr('Netzwerkintervall ändern    ', 'Change network interval     ')}{style(str(state['interval']) + tr(' Sek.', ' sec'), BOLD)}")
         print(f"  {style('[G]', CYAN)} {tr('Ignorier-Muster ändern      ', 'Change ignore patterns      ')}{style(ignore_label, BOLD)}")
         print(f"  {style('[L]', CYAN)} {tr('Datei-Limit ändern          ', 'Change file limit           ')}{style(str(state['max_files']) + tr(' Dateien', ' files'), BOLD)}")
         print(f"  {style('[A]', CYAN)} {tr('Live-Benachrichtigungen     ', 'Live notifications          ')}{notify_label}")
@@ -2760,7 +3075,7 @@ def prompt_export_events(events: list[dict[str, str]]) -> None:
 
 def history_screen(state: dict) -> str:
     """Eigene interaktive Seite für das Ereignis-Protokoll."""
-    filters = ("alle", "alarme", "network", "files")
+    filters = ("alle", "alarme", "network", "files", "security")
     filter_idx = 0
     search_query = ""
     while True:
@@ -2770,13 +3085,14 @@ def history_screen(state: dict) -> str:
             "alarme": tr("Nur Alarme", "Alerts only"),
             "network": tr("Heimnetz", "Network"),
             "files": tr("Dateien", "Files"),
+            "security": tr("Sicherheit", "Security"),
         }
         clear_screen()
         draw_nav_bar("history")
         total_events = count_history_entries()
         if mode == "alarme":
             shown = load_history_events(alerts_only=True, search=search_query)
-        elif mode in ("network", "files"):
+        elif mode in ("network", "files", "security"):
             shown = load_history_events(kind=mode, search=search_query)
         else:
             shown = load_history_events(search=search_query)
@@ -2895,6 +3211,8 @@ def main() -> int:
     parser.add_argument("--once", action="store_true", help="Einmal ohne Menü durchlaufen / Run once without menu.")
     parser.add_argument("--security-audit", action="store_true", help="Nur lesende Sicherheitsprüfung des eigenen macOS-Geräts / Run a read-only security audit of this macOS device.")
     parser.add_argument("--protect-dir", action="append", default=None, metavar="PATH", help="Ordnerberechtigungen im Sicherheitsbericht prüfen (mehrfach nutzbar) / Include folder permissions in the security report (repeatable).")
+    parser.add_argument("--startup-audit", action="store_true", help="Optional Anmeldeobjekte und LaunchAgents prüfen / Optionally audit login items and LaunchAgents.")
+    parser.add_argument("--reset-startup-baseline", action="store_true", help="Nach eigener Prüfung Startobjekt-Baseline neu speichern / Reset startup-item baseline after review.")
     parser.add_argument("--watch", type=int, metavar="SEC", help="Dauerüberwachung starten / Start live watch.")
     parser.add_argument("--ping-subnet", action="store_true", help="ARP-Tabelle per Ping-Sweep auffrischen / Refresh ARP via ping sweep.")
     network_target = parser.add_mutually_exclusive_group()
@@ -2938,12 +3256,19 @@ def main() -> int:
             parser.error("--security-audit cannot be combined with scan, export, or reset options.")
         if args.lang:
             set_language(args.lang)
+        if args.reset_startup_baseline and not args.startup_audit:
+            parser.error("--reset-startup-baseline requires --startup-audit.")
         saved_protected_dirs, profile_error = load_protected_directories_read_only()
         protected_dirs = list(dict.fromkeys([*saved_protected_dirs, *(args.protect_dir or [])]))
-        report = run_security_posture_check(protected_dirs)
+        report = run_security_posture_check(
+            protected_dirs,
+            include_startup_items=args.startup_audit,
+            reset_startup_baseline=args.reset_startup_baseline,
+        )
         if profile_error:
             report["checks"].append(profile_error)
             report["summary"]["unknown"] += 1
+        record_security_audit(report)
         if args.json:
             print(json.dumps(report, indent=2, ensure_ascii=False))
         else:
@@ -2952,6 +3277,8 @@ def main() -> int:
 
     if args.protect_dir:
         parser.error("--protect-dir requires --security-audit.")
+    if args.startup_audit or args.reset_startup_baseline:
+        parser.error("--startup-audit and --reset-startup-baseline require --security-audit.")
 
     if args.redact and not args.export_logs:
         parser.error("--redact requires --export-logs.")
