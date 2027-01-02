@@ -2438,7 +2438,7 @@ def main_menu_screen(state: dict) -> str:
         print(f"  {style('[4]', GREEN)} {tr('Live-Überwachung       ', 'Live Watch             ')}{style(tr('→ Dauerüberwachung mit direktem Tab-Wechsel', '→ Continuous monitoring with tab switching'), DIM)}")
         print(f"  {style('[5]', GOLD)} {tr('Einstellungen          ', 'Settings               ')}{style(tr('→ Ordner, Ping, Muster, Sprache, Reset', '→ Folders, ping, patterns, language, reset'), DIM)}")
         print(f"  {style('[6]', CYAN)} {tr('Verlauf                ', 'History                ')}{style(tr('→ Ereignis-Protokoll, Filter & Export', '→ Event log, filters & export'), DIM)}")
-        print(f"  {style('[B]', ORANGE)} {tr('Feuer-Banner           ', 'Fire Banner            ')}{style(tr('→ Start-Animation erneut abspielen', '→ Replay startup animation'), DIM)}")
+        print(f"  {style('[B]', ORANGE)} {tr('Neu starten            ', 'Restart Watchman       ')}{style(tr('→ Watchman neu starten', '→ Restart Watchman'), DIM)}")
         print(f"  {style('[0]', DIM)} {tr('Beenden', 'Exit')}")
         print()
         print(style(tr("  Tipp: Tasten 1–6 oder ←/→ wechseln direkt ohne Enter.", "  Tip: Keys 1–6 or ←/→ switch directly without Enter."), DIM))
@@ -2447,8 +2447,7 @@ def main_menu_screen(state: dict) -> str:
         if key == "ctrl_c":
             return "quit"
         if key == "b":
-            play_animated_banner()
-            continue
+            return "restart"
         target = resolve_nav_key(key, "menu")
         if target and target != "menu":
             return target
@@ -2854,6 +2853,7 @@ def interactive_menu(state: dict, choose_language: bool = True) -> int:
         "settings": settings_screen,
         "history": history_screen,
     }
+    restart_requested = False
     enter_alt_screen()
     try:
         if choose_language:
@@ -2867,9 +2867,24 @@ def interactive_menu(state: dict, choose_language: bool = True) -> int:
         while current != "quit":
             handler = routes.get(current, main_menu_screen)
             current = handler(state)
-        return 0
+            if current == "restart":
+                restart_requested = True
+                break
     finally:
         exit_alt_screen()
+    if restart_requested:
+        try:
+            os.execv(sys.executable, [sys.executable, *sys.argv])
+        except OSError as error:
+            print(
+                style(
+                    tr(f"Neustart fehlgeschlagen: {error}", f"Restart failed: {error}"),
+                    RED,
+                ),
+                file=sys.stderr,
+            )
+            return 1
+    return 0
 
 
 def main() -> int:

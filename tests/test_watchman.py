@@ -59,6 +59,48 @@ class WatchmanTestCase(unittest.TestCase):
         watchman._ACTIVE_EVENT_KEYS.clear()
         self._tmpdir.cleanup()
 
+    def test_main_menu_b_key_requests_restart(self) -> None:
+        with (
+            mock.patch.object(watchman, "clear_screen"),
+            mock.patch.object(watchman, "draw_nav_bar"),
+            mock.patch.object(watchman, "draw_header"),
+            mock.patch.object(watchman, "format_watch_dirs_summary", return_value="folders"),
+            mock.patch.object(watchman, "read_key", return_value="b"),
+            mock.patch.object(watchman, "play_animated_banner") as play_banner,
+        ):
+            result = watchman.main_menu_screen(
+                {"ping_subnet": False, "interval": 30, "watch_dirs": []}
+            )
+        self.assertEqual(result, "restart")
+        play_banner.assert_not_called()
+
+    def test_interactive_menu_restarts_after_restoring_terminal(self) -> None:
+        events: list[str] = []
+        with (
+            mock.patch.object(watchman, "enter_alt_screen"),
+            mock.patch.object(
+                watchman,
+                "exit_alt_screen",
+                side_effect=lambda: events.append("exit"),
+            ),
+            mock.patch.object(watchman, "play_animated_banner"),
+            mock.patch.object(watchman, "main_menu_screen", return_value="restart"),
+            mock.patch.object(watchman.sys, "executable", "/test/python"),
+            mock.patch.object(watchman.sys, "argv", ["watchman.py", "--lang", "de"]),
+            mock.patch.object(
+                watchman.os,
+                "execv",
+                side_effect=lambda *_args: events.append("exec"),
+            ) as execv,
+        ):
+            result = watchman.interactive_menu({}, choose_language=False)
+        self.assertEqual(result, 0)
+        self.assertEqual(events, ["exit", "exec"])
+        execv.assert_called_once_with(
+            "/test/python",
+            ["/test/python", "watchman.py", "--lang", "de"],
+        )
+
     def test_parse_arp_output_filters_broadcast_and_incomplete(self) -> None:
         sample = "\n".join(
             [
