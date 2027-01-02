@@ -782,6 +782,27 @@ class WatchmanTestCase(unittest.TestCase):
         self.assertEqual(watchman.decode_arrow_sequence("O", "C"), "right")
         self.assertEqual(watchman.decode_arrow_sequence("O", "D"), "left")
 
+    @unittest.skipUnless(hasattr(os, "openpty"), "requires a pseudo-terminal")
+    def test_folder_browser_reads_arrow_sequences_from_tty(self) -> None:
+        import pty
+
+        start = self.tmp / "tty-browser"
+        (start / "alpha").mkdir(parents=True)
+        (start / "beta").mkdir()
+        master_fd, slave_fd = pty.openpty()
+        try:
+            watchman.tty.setraw(slave_fd)
+            os.write(master_fd, b"\x1b[B\x1b[Ca")
+            with os.fdopen(slave_fd, "r", encoding="utf-8", buffering=8192) as terminal_input:
+                with (
+                    mock.patch.object(watchman.sys, "stdin", terminal_input),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    selected = watchman.browse_for_folder(start)
+        finally:
+            os.close(master_fd)
+        self.assertEqual(selected, (start / "beta").resolve())
+
     def test_watched_and_protected_folder_add_use_browser(self) -> None:
         watched = self.tmp / "watched"
         protected = self.tmp / "protected"
