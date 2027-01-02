@@ -2396,23 +2396,23 @@ def read_key(timeout: float | None = None) -> str | None:
     fd = sys.stdin.fileno()
     old_settings = termios.tcgetattr(fd)
     try:
-        tty.setraw(fd)
-        ready, _, _ = select.select([sys.stdin], [], [], timeout)
+        tty.setraw(fd, termios.TCSANOW)
+        ready, _, _ = select.select([fd], [], [], timeout)
         if not ready:
             return None
-        ch = sys.stdin.read(1)
+        ch = os.read(fd, 1).decode("utf-8", errors="ignore")
         if ch in ("\x03", "\x04"):  # Strg+C / Strg+D
             return "ctrl_c"
         if ch in ("\r", "\n"):
             return "enter"
         if ch == "\x1b":
             # Pfeiltasten & andere Escape-Sequenzen sauber lesen, ohne versehentlich ins Menü zu springen
-            if select.select([sys.stdin], [], [], 0.15)[0]:
-                seq = sys.stdin.read(1)
+            if select.select([fd], [], [], 0.15)[0]:
+                seq = os.read(fd, 1).decode("utf-8", errors="ignore")
                 if seq in ("[", "O"):
                     rest = ""
-                    while select.select([sys.stdin], [], [], 0.1)[0]:
-                        nxt = sys.stdin.read(1)
+                    while select.select([fd], [], [], 0.1)[0]:
+                        nxt = os.read(fd, 1).decode("utf-8", errors="ignore")
                         rest += nxt
                         if "@" <= nxt <= "~":
                             break
