@@ -35,9 +35,12 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Literal, TypedDict
+
+import anomaly_detector
+import dependency_auditor
 
 try:
     import termios
@@ -1335,6 +1338,222 @@ def record_event(
         title = tr("Watchman Alarm", "Watchman Alert") if level == "alert" else tr("Watchman Hinweis", "Watchman Warning")
         send_notification(title, message)
     return True
+
+
+def load_recent_file_change_events(within_seconds: int = 3600) -> list[dict[str, object]]:
+    """Liest kürzliche Dateiänderungs-Alarme (read-only) für die Auth-Korrelation."""
+    if not DB_FILE.exists():
+        return []
+    cutoff = (datetime.now() - timedelta(seconds=max(60, within_seconds))).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+    try:
+        conn = sqlite3.connect(f"file:{DB_FILE}?mode=ro", uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                "SELECT timestamp, kind, level, message FROM events "
+                "WHERE kind = 'files' AND level IN ('alert', 'warn') AND timestamp >= ? "
+                "ORDER BY id DESC LIMIT 200",
+                (cutoff,),
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return []
+    return [
+        {
+            "timestamp": row["timestamp"],
+            "kind": row["kind"],
+            "level": row["level"],
+            "message": row["message"],
+        }
+        for row in rows
+    ]
+
+
+def record_auth_audit(report: anomaly_detector.AnomalyReport) -> None:
+    findings = report["findings"]
+    active_keys = {f"auth:{finding['id']}" for finding in findings}
+    clear_event_keys_except("auth:", active_keys)
+    if report["status"] in {"unknown", "unsupported"}:
+        detail = report["note"] or report["source"]
+        record_event(
+            "auth",
+            "warn",
+            tr(
+                f"Auth-/Anomalieprüfung unvollständig ({report['source']}): {detail}",
+                f"Auth/anomaly audit incomplete ({report['source']}): {detail}",
+            ),
+            notify=False,
+        )
+        return
+    if not findings:
+        record_event(
+            "auth",
+            "info",
+            tr(
+                f"Auth-/Anomalieprüfung abgeschlossen: {report['events_parsed']} Ereignis(se) geprüft, keine Anomalien.",
+                f"Auth/anomaly audit completed: {report['events_parsed']} event(s) checked, no anomalies.",
+            ),
+        )
+        return
+    for finding in findings:
+        level = "alert" if finding["severity"] in {"critical", "high"} else "warn"
+        msg = finding["detail_de"] if _LANG == "de" else finding["detail_en"]
+        record_event(
+            "auth",
+            level,
+            msg,
+            notify=False,
+            event_key=f"auth:{finding['id']}",
+        )
+    critical_count = report["summary"]["critical"]
+    send_notification(
+        tr("Watchman Auth-Anomalie", "Watchman auth anomaly"),
+        tr(
+            f"{len(findings)} Befund(e) ({critical_count} kritisch) aus {report['source']}",
+            f"{len(findings)} finding(s) ({critical_count} critical) from {report['source']}",
+        ),
+    )
+
+
+def print_auth_audit_report(report: anomaly_detector.AnomalyReport) -> None:
+    status_labels = {
+        "ok": (tr("OK", "OK"), GREEN),
+        "needs_attention": (tr("Handlungsbedarf", "Needs attention"), RED),
+        "unknown": (tr("Nicht ermittelbar", "Unknown"), GOLD),
+        "unsupported": (tr("Nicht unterstützt", "Unsupported"), DIM),
+    }
+    sev_colors = {
+        "critical": RED,
+        "high": RED,
+        "medium": GOLD,
+        "info": CYAN,
+    }
+    label, color = status_labels[report["status"]]
+    print(style(tr("AUTH- & BRUTE-FORCE-ANALYSE (nur lesend)", "AUTH & BRUTE-FORCE AUDIT (read-only)"), CYAN))
+    print(
+        f"  {tr('Quelle', 'Source')}: {report['source']} · "
+        f"{tr('Status', 'Status')}: {style(label, color)}"
+    )
+    print(
+        f"  {tr('Geprüfte Ereignisse', 'Events parsed')}: {report['events_parsed']} "
+        f"({tr('fehlgeschlagen', 'failed')}: {report['failed_count']}, "
+        f"{tr('erfolgreich', 'success')}: {report['success_count']}, "
+        f"{tr('Fenster', 'window')}: {report['window_seconds']}s, "
+        f"{tr('Schwelle', 'threshold')}: {report['threshold']})"
+    )
+    if report["note"]:
+        print(f"  {style('•', GOLD)} {report['note']}")
+    if not report["findings"]:
+        if report["status"] == "ok":
+            print(f"  {style('•', GREEN)} {tr('Keine Brute-Force- oder Anomaliebefunde.', 'No brute-force or anomaly findings.')}")
+        return
+    for finding in report["findings"]:
+        fcolor = sev_colors[finding["severity"]]
+        detail = finding["detail_de"] if _LANG == "de" else finding["detail_en"]
+        print(f"  {style('•', fcolor)} [{finding['severity'].upper()}] {detail}")
+        if finding["correlated_files"]:
+            for file_msg in finding["correlated_files"]:
+                print(f"    ↳ {style(file_msg, DIM)}")
+
+
+def record_dependency_audit(report: dependency_auditor.DependencyReport) -> None:
+    findings = report["findings"]
+    active_keys = {f"dep:{finding['id']}" for finding in findings}
+    clear_event_keys_except("dep:", active_keys)
+    if report["status"] == "unknown":
+        detail = report["note"] or report["source"]
+        record_event(
+            "dependencies",
+            "warn",
+            tr(
+                f"Dependency-Audit unvollständig ({report['source']}): {detail}",
+                f"Dependency audit incomplete ({report['source']}): {detail}",
+            ),
+            notify=False,
+        )
+        return
+    if report["offline"]:
+        record_event(
+            "dependencies",
+            "info",
+            tr(
+                f"Dependency-Audit (offline): {len(report['manifests_scanned'])} Manifest(e), {report['dependencies_checked']} gepinnte Pakete.",
+                f"Dependency audit (offline): {len(report['manifests_scanned'])} manifest(s), {report['dependencies_checked']} pinned package(s).",
+            ),
+            notify=False,
+        )
+        return
+    if not findings:
+        record_event(
+            "dependencies",
+            "info",
+            tr(
+                f"Dependency-Audit abgeschlossen: {report['dependencies_checked']} Paket(e) in {len(report['manifests_scanned'])} Manifest(en) ohne bekannte Schwachstellen.",
+                f"Dependency audit completed: {report['dependencies_checked']} package(s) in {len(report['manifests_scanned'])} manifest(s) with no known vulnerabilities.",
+            ),
+        )
+        return
+    for finding in findings:
+        level = "alert" if finding["severity"] in {"critical", "high"} else "warn"
+        msg = finding["detail_de"] if _LANG == "de" else finding["detail_en"]
+        record_event(
+            "dependencies",
+            level,
+            msg,
+            notify=False,
+            event_key=f"dep:{finding['id']}",
+        )
+    critical_or_high = report["summary"]["critical"] + report["summary"]["high"]
+    send_notification(
+        tr("Watchman Dependency-Audit", "Watchman dependency audit"),
+        tr(
+            f"{len(findings)} Schwachstelle(n) ({critical_or_high} hoch/kritisch) gefunden.",
+            f"{len(findings)} vulnerability(ies) ({critical_or_high} high/critical) found.",
+        ),
+    )
+
+
+def print_dependency_audit_report(report: dependency_auditor.DependencyReport) -> None:
+    status_labels = {
+        "ok": (tr("OK", "OK"), GREEN),
+        "needs_attention": (tr("Handlungsbedarf", "Needs attention"), RED),
+        "unknown": (tr("Nicht ermittelbar", "Unknown"), GOLD),
+    }
+    sev_colors = {
+        "critical": RED,
+        "high": RED,
+        "medium": GOLD,
+        "info": CYAN,
+    }
+    label, color = status_labels[report["status"]]
+    print(style(tr("DEPENDENCY-AUDITOR / CVE-CHECK (nur lesend)", "DEPENDENCY AUDITOR / CVE CHECK (read-only)"), CYAN))
+    print(
+        f"  {tr('Quelle', 'Source')}: {report['source']} · "
+        f"{tr('Status', 'Status')}: {style(label, color)}"
+    )
+    print(
+        f"  {tr('Manifeste', 'Manifests')}: {len(report['manifests_scanned'])} · "
+        f"{tr('Gepinnte Pakete', 'Pinned packages')}: {report['dependencies_checked']} · "
+        f"{tr('Ungepinnt', 'Unpinned')}: {report['unpinned_count']}"
+    )
+    if report["note"]:
+        print(f"  {style('•', GOLD)} {report['note']}")
+    if not report["findings"]:
+        if report["status"] == "ok" and not report["offline"]:
+            print(
+                f"  {style('•', GREEN)} "
+                f"{tr('Keine bekannten CVEs / Schwachstellen gefunden.', 'No known CVEs / vulnerabilities found.')}"
+            )
+        return
+    for finding in report["findings"]:
+        fcolor = sev_colors[finding["severity"]]
+        detail = finding["detail_de"] if _LANG == "de" else finding["detail_en"]
+        print(f"  {style('•', fcolor)} [{finding['severity'].upper()}] {detail}")
+        for manifest_path in finding["manifests"][:3]:
+            print(f"    ↳ {style(manifest_path, DIM)}")
 
 
 def record_security_audit(report: SecurityAuditReport) -> None:
@@ -4183,7 +4402,7 @@ def prompt_export_events(events: list[dict[str, str]]) -> None:
 
 def history_screen(state: dict) -> str:
     """Eigene interaktive Seite für das Ereignis-Protokoll."""
-    filters = ("alle", "alarme", "network", "files", "security")
+    filters = ("alle", "alarme", "network", "files", "security", "auth", "dependencies")
     filter_idx = 0
     search_query = ""
     selected_index = 0
@@ -4195,13 +4414,15 @@ def history_screen(state: dict) -> str:
             "network": tr("Heimnetz", "Network"),
             "files": tr("Dateien", "Files"),
             "security": tr("Sicherheit", "Security"),
+            "auth": tr("Auth / Anomalien", "Auth / Anomalies"),
+            "dependencies": tr("Abhängigkeiten", "Dependencies"),
         }
         clear_screen()
         draw_nav_bar("history")
         total_events = count_history_entries()
         if mode == "alarme":
             shown = load_history_events(alerts_only=True, search=search_query, include_status=True)
-        elif mode in ("network", "files", "security"):
+        elif mode in ("network", "files", "security", "auth", "dependencies"):
             shown = load_history_events(kind=mode, search=search_query, include_status=True)
         else:
             shown = load_history_events(search=search_query, include_status=True)
@@ -4359,6 +4580,13 @@ def main() -> int:
     parser.add_argument("--protect-dir", action="append", default=None, metavar="PATH", help="Ordnerberechtigungen im Sicherheitsbericht prüfen (mehrfach nutzbar) / Include folder permissions in the security report (repeatable).")
     parser.add_argument("--startup-audit", action="store_true", help="Optional Anmeldeobjekte und LaunchAgents prüfen / Optionally audit login items and LaunchAgents.")
     parser.add_argument("--reset-startup-baseline", action="store_true", help="Nach eigener Prüfung Startobjekt-Baseline neu speichern / Reset startup-item baseline after review.")
+    parser.add_argument("--auth-audit", action="store_true", help="Nur lesende Auth-Log- & Brute-Force-Anomalieprüfung / Run read-only auth log & brute-force anomaly audit.")
+    parser.add_argument("--auth-log", default=None, metavar="PATH", help="Eigene Auth-Log-Datei für --auth-audit lesen / Custom auth log file for --auth-audit.")
+    parser.add_argument("--auth-window", type=int, default=anomaly_detector.DEFAULT_WINDOW_SECONDS, metavar="SEC", help=f"Zeitfenster für Brute-Force-Erkennung in Sekunden / Sliding window in seconds (default: {anomaly_detector.DEFAULT_WINDOW_SECONDS}).")
+    parser.add_argument("--auth-threshold", type=int, default=anomaly_detector.DEFAULT_FAILED_THRESHOLD, metavar="N", help=f"Schwelle fehlgeschlagener Logins pro Fenster / Failed login threshold per window (default: {anomaly_detector.DEFAULT_FAILED_THRESHOLD}).")
+    parser.add_argument("--auth-lookback", type=int, default=60, metavar="MIN", help="Rückblick-Zeitraum für System-Logs in Minuten / Lookback period for system logs in minutes (default: 60).")
+    parser.add_argument("--dep-audit", action="store_true", help="Abhängigkeiten (requirements, pyproject, package-lock, Cargo.lock) über OSV.dev auf CVEs prüfen / Audit dependencies for known CVEs via OSV.dev.")
+    parser.add_argument("--dep-offline", action="store_true", help="Nur Manifeste einlesen, ohne OSV.dev abzufragen / Parse manifests only without querying OSV.dev.")
     parser.add_argument("--watch", type=int, metavar="SEC", help="Dauerüberwachung starten / Start live watch.")
     parser.add_argument("--ping-subnet", action="store_true", help="ARP-Tabelle per Ping-Sweep auffrischen / Refresh ARP via ping sweep.")
     network_target = parser.add_mutually_exclusive_group()
@@ -4405,7 +4633,7 @@ def main() -> int:
         parser.error("--preview-reset-baseline cannot be combined with scan, export, or integrity options.")
 
     if args.install_autostart or args.remove_autostart or args.autostart_status:
-        if any((args.security_audit, args.network, args.files, args.once, args.watch is not None, args.reset_baseline, args.preview_reset_baseline, args.export_logs, args.json)):
+        if any((args.security_audit, args.auth_audit, args.dep_audit, args.network, args.files, args.once, args.watch is not None, args.reset_baseline, args.preview_reset_baseline, args.export_logs, args.json)):
             parser.error("Autostart options cannot be combined with scan, audit, export, or reset options.")
         saved = load_settings()
         interval = saved.get("interval", 30)
@@ -4419,7 +4647,11 @@ def main() -> int:
 
     if args.security_audit:
         if (
-            args.network
+            args.auth_audit
+            or args.auth_log
+            or args.dep_audit
+            or args.dep_offline
+            or args.network
             or args.files
             or args.once
             or args.watch is not None
@@ -4479,6 +4711,134 @@ def main() -> int:
         parser.error("--protect-dir requires --security-audit.")
     if args.startup_audit or args.reset_startup_baseline:
         parser.error("--startup-audit and --reset-startup-baseline require --security-audit.")
+
+    if args.auth_audit:
+        if (
+            args.security_audit
+            or args.dep_audit
+            or args.dep_offline
+            or args.network
+            or args.files
+            or args.once
+            or args.watch is not None
+            or args.ping_subnet
+            or args.interface is not None
+            or args.subnet is not None
+            or args.dir
+            or args.ignore
+            or args.export_logs
+            or args.export_out
+            or args.redact
+            or args.reset_baseline
+            or args.confirm_reset_baseline
+            or args.preview_reset_baseline
+            or args.text_diffs
+            or args.accept_integrity
+        ):
+            parser.error("--auth-audit cannot be combined with scan, export, or reset options.")
+        if args.lang:
+            set_language(args.lang)
+        if args.notify:
+            set_notifications_enabled(True)
+        else:
+            notifications_enabled, notification_error = load_notifications_read_only()
+            set_notifications_enabled(notifications_enabled)
+            if notification_error:
+                print(
+                    style(
+                        tr(
+                            f"Benachrichtigungen deaktiviert: Einstellung nicht lesbar ({notification_error}).",
+                            f"Notifications disabled: could not read setting ({notification_error}).",
+                        ),
+                        GOLD,
+                    ),
+                    file=sys.stderr,
+                )
+        recent_files = load_recent_file_change_events(
+            within_seconds=max(3600, args.auth_lookback * 60 + anomaly_detector.DEFAULT_CORRELATION_WINDOW_SECONDS)
+        )
+        auth_report = anomaly_detector.run_auth_audit(
+            log_path=Path(args.auth_log) if args.auth_log else None,
+            window_seconds=args.auth_window,
+            failed_threshold=args.auth_threshold,
+            lookback_minutes=args.auth_lookback,
+            recent_file_events=recent_files,
+        )
+        record_auth_audit(auth_report)
+        if args.json:
+            print(json.dumps(auth_report, indent=2, ensure_ascii=False))
+        else:
+            print_auth_audit_report(auth_report)
+        return anomaly_detector.auth_audit_exit_code(auth_report)
+
+    if args.auth_log:
+        parser.error("--auth-log requires --auth-audit.")
+    if args.auth_window != anomaly_detector.DEFAULT_WINDOW_SECONDS:
+        parser.error("--auth-window requires --auth-audit.")
+    if args.auth_threshold != anomaly_detector.DEFAULT_FAILED_THRESHOLD:
+        parser.error("--auth-threshold requires --auth-audit.")
+    if args.auth_lookback != 60:
+        parser.error("--auth-lookback requires --auth-audit.")
+
+    if args.dep_audit:
+        if (
+            args.security_audit
+            or args.auth_audit
+            or args.network
+            or args.files
+            or args.once
+            or args.watch is not None
+            or args.ping_subnet
+            or args.interface is not None
+            or args.subnet is not None
+            or args.ignore
+            or args.export_logs
+            or args.export_out
+            or args.redact
+            or args.reset_baseline
+            or args.confirm_reset_baseline
+            or args.preview_reset_baseline
+            or args.text_diffs
+            or args.accept_integrity
+        ):
+            parser.error("--dep-audit cannot be combined with scan, export, or reset options.")
+        if args.lang:
+            set_language(args.lang)
+        if args.notify:
+            set_notifications_enabled(True)
+        else:
+            notifications_enabled, notification_error = load_notifications_read_only()
+            set_notifications_enabled(notifications_enabled)
+            if notification_error:
+                print(
+                    style(
+                        tr(
+                            f"Benachrichtigungen deaktiviert: Einstellung nicht lesbar ({notification_error}).",
+                            f"Notifications disabled: could not read setting ({notification_error}).",
+                        ),
+                        GOLD,
+                    ),
+                    file=sys.stderr,
+                )
+        if args.dir:
+            dep_dirs = [Path(p).expanduser().resolve() for p in args.dir]
+        else:
+            saved_dep_dirs = load_settings().get("watch_dirs", [])
+            dep_dirs = (
+                [Path(str(p)).expanduser().resolve() for p in saved_dep_dirs]
+                if isinstance(saved_dep_dirs, list) and saved_dep_dirs
+                else [Path(".").resolve()]
+            )
+        dep_report = dependency_auditor.run_dependency_audit(dep_dirs, offline=args.dep_offline)
+        record_dependency_audit(dep_report)
+        if args.json:
+            print(json.dumps(dep_report, indent=2, ensure_ascii=False))
+        else:
+            print_dependency_audit_report(dep_report)
+        return dependency_auditor.dependency_audit_exit_code(dep_report)
+
+    if args.dep_offline:
+        parser.error("--dep-offline requires --dep-audit.")
 
     if args.redact and not args.export_logs:
         parser.error("--redact requires --export-logs.")

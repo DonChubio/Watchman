@@ -20,6 +20,6 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Syntax check
-        run: python -m py_compile watchman.py
+        run: python -m py_compile watchman.py anomaly_detector.py dependency_auditor.py
       - name: Run unit tests
         run: python -m unittest discover -s tests -v

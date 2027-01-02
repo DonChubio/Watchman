@@ -71,6 +71,10 @@ New devices and file changes remain flagged until you explicitly replace the bas
 - Include folder permissions: `python3 watchman.py --security-audit --protect-dir ~/Documents --protect-dir ~/Pictures`
 - Optionally audit login items and LaunchAgents: `python3 watchman.py --security-audit --startup-audit`
 - Reset the startup-item baseline after review: `python3 watchman.py --security-audit --startup-audit --reset-startup-baseline`
+- Read-only auth & brute-force anomaly audit: `python3 watchman.py --auth-audit`
+- Auth audit against a custom log file as JSON: `python3 watchman.py --auth-audit --auth-log /path/to/auth.log --auth-window 300 --auth-threshold 5 --json`
+- Dependency / CVE audit via OSV.dev: `python3 watchman.py --dep-audit -d /path/to/project`
+- Offline manifest inventory without querying OSV.dev: `python3 watchman.py --dep-audit --dep-offline -d /path/to/project --json`
 
 ## Tests
 
@@ -85,6 +89,10 @@ Use only on your own network and your own directories. Baselines and event logs 
 `--security-audit` checks the macOS firewall, FileVault, and automatic update checks, and stores findings locally in `watchman.db`. Security and file alerts send a macOS notification when Settings (`[A]`) is enabled; `--notify` enables notifications for the current invocation. Add or remove persistent protected folders in Settings (`[5]` → `[C]`); the audit includes them automatically. Repeated `--protect-dir` options add folders for one invocation only. The bounded folder check inspects group/other write bits and detects ACL entries, but does not calculate effective ACL permissions; folders with ACLs are therefore reported as unknown.
 
 `--startup-audit` optionally inventories login items and LaunchAgents/Daemons. The first complete run saves a local baseline and reports it as unknown so you can review the entries. Later changes are reported and logged; after reviewing them, you can reset the baseline with `--reset-startup-baseline`. Watchman does not request administrator or Full Disk Access; unreadable areas remain marked incomplete. The audit does not change macOS security settings or install updates. Exit code `0` means all checks passed, `1` means at least one finding needs attention, and `2` means at least one check could not be determined or is unsupported and no finding needs attention.
+
+`--auth-audit` (`anomaly_detector.py`, stdlib-only) inspects authentication logs read-only across macOS (`log show`), Linux (`/var/log/auth.log`, `/var/log/secure`, or `journalctl`), Windows (Security Event Log IDs `4625`/`4624`), or any custom file passed via `--auth-log`. It uses sliding-window counters (`--auth-window`, `--auth-threshold`, `--auth-lookback`) to flag brute-force bursts, password spraying, and logins succeeding after repeated failures, and correlates them with recent file-integrity alerts stored in `watchman.db`. Findings are logged and deduplicated under the History filter **Auth / Anomalies** (`0` = no findings, `1` = findings detected, `2` = log unreadable/unsupported).
+
+`--dep-audit` (`dependency_auditor.py`, stdlib-only) discovers `requirements*.txt`, `pyproject.toml`, `poetry.lock`, `package-lock.json`, `package.json`, and `Cargo.lock` inside watched folders (skipping `.git`, `node_modules`, `.venv`, etc.) and queries the keyless [OSV.dev](https://osv.dev/) batch API for known vulnerabilities and fix versions. Unpinned dependencies are counted separately. Use `--dep-offline` to parse manifests without making network requests. Findings are stored and deduplicated under the History filter **Dependencies** (`0` = no known vulnerabilities, `1` = vulnerabilities found, `2` = API/read error).
 
 `--redact` replaces exported event messages with `[REDACTED]` while keeping timestamps, scope, and level. The scan target (automatic, interface, or CIDR) is persisted in Settings. `--interface` and `--subnet` override the saved target for the current invocation only. If a saved interface is unavailable, Watchman warns and falls back to automatic detection. Scan summaries are stored separately from device alerts; the latest 5,000 are retained and included in History and exports. Live Watch polls file metadata every 2 seconds by default (detection only, no blocking); network checks keep their configured interval.
 
