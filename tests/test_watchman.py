@@ -67,6 +67,7 @@ class WatchmanTestCase(unittest.TestCase):
             mock.patch.object(watchman, "format_watch_dirs_summary", return_value="folders"),
             mock.patch.object(watchman, "read_key", return_value="b"),
             mock.patch.object(watchman, "play_animated_banner") as play_banner,
+            contextlib.redirect_stdout(io.StringIO()),
         ):
             result = watchman.main_menu_screen(
                 {"ping_subnet": False, "interval": 30, "watch_dirs": []}
@@ -304,6 +305,7 @@ class WatchmanTestCase(unittest.TestCase):
         self.assertEqual(watchman.security_posture_exit_code(report), 2)
         self.assertTrue(all("permission denied" in check["detail"] for check in report["checks"]))
 
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits are not portable to Windows")
     def test_protected_folder_audit_detects_group_or_other_write_bits(self) -> None:
         folder = self.tmp / "protected"
         folder.mkdir()
@@ -318,6 +320,7 @@ class WatchmanTestCase(unittest.TestCase):
         self.assertEqual(result["status"], "needs_attention")
         self.assertIn("andere 1", result["detail"])
 
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits are not portable to Windows")
     def test_protected_folder_audit_does_not_claim_acl_safety(self) -> None:
         folder = self.tmp / "private"
         folder.mkdir()
@@ -330,6 +333,7 @@ class WatchmanTestCase(unittest.TestCase):
         self.assertEqual(result["status"], "unknown")
         self.assertIn("ACLs auf 1 Objekten", result["detail"])
 
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits are not portable to Windows")
     def test_protected_folder_audit_reports_clean_modes_when_no_acls_exist(self) -> None:
         folder = self.tmp / "private"
         folder.mkdir()
@@ -342,6 +346,7 @@ class WatchmanTestCase(unittest.TestCase):
         self.assertEqual(result["status"], "ok")
         self.assertIn("Keine ACLs erkannt", result["detail"])
 
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits are not portable to Windows")
     def test_protected_folder_audit_marks_entry_limit_as_incomplete(self) -> None:
         folder = self.tmp / "private"
         folder.mkdir()
