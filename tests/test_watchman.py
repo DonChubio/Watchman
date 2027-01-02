@@ -59,6 +59,183 @@ class WatchmanTestCase(unittest.TestCase):
         watchman._ACTIVE_EVENT_KEYS.clear()
         self._tmpdir.cleanup()
 
+    def test_main_menu_b_key_requests_restart(self) -> None:
+        with (
+            mock.patch.object(watchman, "clear_screen"),
+            mock.patch.object(watchman, "draw_nav_bar"),
+            mock.patch.object(watchman, "draw_header"),
+            mock.patch.object(watchman, "format_watch_dirs_summary", return_value="folders"),
+            mock.patch.object(watchman, "read_key", return_value="b"),
+            mock.patch.object(watchman, "play_animated_banner") as play_banner,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            result = watchman.main_menu_screen(
+                {"ping_subnet": False, "interval": 30, "watch_dirs": []}
+            )
+        self.assertEqual(result, "restart")
+        play_banner.assert_not_called()
+
+    def test_interactive_menu_restarts_after_restoring_terminal(self) -> None:
+        events: list[str] = []
+        with (
+            mock.patch.object(watchman, "enter_alt_screen"),
+            mock.patch.object(
+                watchman,
+                "exit_alt_screen",
+                side_effect=lambda: events.append("exit"),
+            ),
+            mock.patch.object(watchman, "play_animated_banner"),
+            mock.patch.object(watchman, "main_menu_screen", return_value="restart"),
+            mock.patch.object(watchman.sys, "executable", "/test/python"),
+            mock.patch.object(watchman.sys, "argv", ["watchman.py", "--lang", "de"]),
+            mock.patch.object(
+                watchman.os,
+                "execv",
+                side_effect=lambda *_args: events.append("exec"),
+            ) as execv,
+        ):
+            result = watchman.interactive_menu({}, choose_language=False)
+        self.assertEqual(result, 0)
+        self.assertEqual(events, ["exit", "exec"])
+        execv.assert_called_once_with(
+            "/test/python",
+            ["/test/python", "watchman.py", "--lang", "de"],
+        )
+
+    def test_live_watch_checks_files_more_often_than_network(self) -> None:
+        state = {
+            "interval": 30,
+            "watch_dirs": [],
+            "max_files": 500,
+            "ignore_patterns": [],
+            "ping_subnet": False,
+            "network_target_mode": "auto",
+            "network_target_value": "",
+        }
+        with (
+            mock.patch.object(watchman.time, "monotonic", side_effect=[0, 0, 0, 0, 2, 2, 2]),
+            mock.patch.object(watchman.time, "sleep", side_effect=[None, KeyboardInterrupt]),
+            mock.patch.object(watchman, "run_network_check") as network_check,
+            mock.patch.object(watchman, "run_file_checks") as file_check,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            result = watchman.run_live_watch(state)
+        self.assertEqual(result, "menu")
+        network_check.assert_called_once()
+        self.assertEqual(file_check.call_count, 2)
+        self.assertTrue(all(call.kwargs["quiet"] for call in file_check.call_args_list))
+
+    def test_startup_inventory_collects_launch_agents_and_login_items(self) -> None:
+        startup_dir = self.tmp / "LaunchAgents"
+        startup_dir.mkdir()
+        agent_path = startup_dir / "com.example.agent.plist"
+        agent_path.write_bytes(b"invalid plist, still inventoried by hash")
+        with mock.patch.object(
+            watchman.subprocess,
+            "run",
+            return_value=mock.Mock(
+                returncode=0,
+                stdout="Login item\n    URL: file:///Applications/Example.app\n",
+                stderr="",
+            ),
+        ):
+            inventory, errors = watchman.collect_startup_inventory([startup_dir])
+        self.assertFalse(errors)
+        self.assertIn(f"launchd:{agent_path}", inventory)
+        self.assertIn("login:file:///Applications/Example.app", inventory)
+
+    def test_startup_audit_creates_baseline_then_reports_changes(self) -> None:
+        baseline = {
+            "launchd:/Users/test/agent.plist": {
+                "fingerprint": "first",
+                "label": "Agent",
+            }
+        }
+        with mock.patch.object(watchman, "collect_startup_inventory", return_value=(baseline, [])):
+            first = watchman.audit_startup_items()
+            unchanged = watchman.audit_startup_items()
+        self.assertEqual(first["status"], "unknown")
+        self.assertIn("Baseline lokal gespeichert", first["detail"])
+        self.assertEqual(unchanged["status"], "ok")
+
+        updated = {
+            **baseline,
+            "login:file:///Applications/New.app": {
+                "fingerprint": "second",
+                "label": "New.app",
+            },
+        }
+        with mock.patch.object(watchman, "collect_startup_inventory", return_value=(updated, [])):
+            changed = watchman.audit_startup_items()
+            unchanged_baseline = watchman.audit_startup_items()
+            reset = watchman.audit_startup_items(reset_baseline=True)
+            accepted = watchman.audit_startup_items()
+        self.assertEqual(changed["status"], "needs_attention")
+        self.assertIn("1 neu", changed["detail"])
+        self.assertEqual(unchanged_baseline["status"], "needs_attention")
+        self.assertEqual(reset["status"], "unknown")
+        self.assertEqual(accepted["status"], "ok")
+
+    def test_security_audit_events_are_saved_in_history(self) -> None:
+        report: watchman.SecurityAuditReport = {
+            "checked_at": "2027-01-02 00:00:00",
+            "platform": "macOS",
+            "read_only": True,
+            "checks": [
+                {
+                    "id": "firewall",
+                    "label": "Firewall",
+                    "status": "needs_attention",
+                    "detail": "disabled",
+                    "recommendation": "Enable it.",
+                }
+            ],
+            "summary": {"ok": 0, "needs_attention": 1, "unknown": 0, "unsupported": 0},
+        }
+        watchman.set_notifications_enabled(True)
+        with mock.patch.object(watchman, "send_notification") as notify:
+            watchman.record_security_audit(report)
+        notify.assert_called_once()
+        events = watchman.load_events(kind="security")
+        self.assertEqual(len(events), 1)
+        self.assertIn("Firewall: needs_attention", events[0]["message"])
+
+    def test_cli_passes_optional_startup_audit_flags(self) -> None:
+        report: watchman.SecurityAuditReport = {
+            "checked_at": "2027-01-02 00:00:00",
+            "platform": "macOS",
+            "read_only": True,
+            "checks": [],
+            "summary": {"ok": 0, "needs_attention": 0, "unknown": 0, "unsupported": 0},
+        }
+        with (
+            mock.patch.object(
+                watchman.sys,
+                "argv",
+                [
+                    "watchman.py",
+                    "--security-audit",
+                    "--startup-audit",
+                    "--reset-startup-baseline",
+                    "--notify",
+                    "--json",
+                ],
+            ),
+            mock.patch.object(watchman, "load_protected_directories_read_only", return_value=([], None)),
+            mock.patch.object(watchman, "run_security_posture_check", return_value=report) as audit,
+            mock.patch.object(watchman, "record_security_audit"),
+            mock.patch.object(watchman, "set_notifications_enabled") as set_notifications,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            result = watchman.main()
+        self.assertEqual(result, 0)
+        audit.assert_called_once_with(
+            [],
+            include_startup_items=True,
+            reset_startup_baseline=True,
+        )
+        set_notifications.assert_called_once_with(True)
+
     def test_parse_arp_output_filters_broadcast_and_incomplete(self) -> None:
         sample = "\n".join(
             [
@@ -73,6 +250,194 @@ class WatchmanTestCase(unittest.TestCase):
             parsed,
             {"aa:0b:cc:dd:ee:01": {"ip": "192.168.1.1", "hostname": "router.local"}},
         )
+
+    def test_macos_security_audit_reports_firewall_filevault_and_update_checks(self) -> None:
+        results = [
+            mock.Mock(returncode=0, stdout="Firewall is enabled. (State = 1)", stderr=""),
+            mock.Mock(returncode=0, stdout="FileVault is Off.", stderr=""),
+            mock.Mock(returncode=0, stdout="Automatic check is off", stderr=""),
+        ]
+        with (
+            mock.patch.object(watchman.sys, "platform", "darwin"),
+            mock.patch.object(watchman.subprocess, "run", side_effect=results) as run,
+        ):
+            report = watchman.run_security_posture_check()
+
+        self.assertEqual(
+            [check["status"] for check in report["checks"]],
+            ["ok", "needs_attention", "needs_attention"],
+        )
+        self.assertEqual(report["summary"]["ok"], 1)
+        self.assertEqual(report["summary"]["needs_attention"], 2)
+        self.assertEqual(watchman.security_posture_exit_code(report), 1)
+        self.assertEqual(
+            [call.args[0] for call in run.call_args_list],
+            [
+                ["/usr/libexec/ApplicationFirewall/socketfilterfw", "--getglobalstate"],
+                ["fdesetup", "status"],
+                ["softwareupdate", "--schedule"],
+            ],
+        )
+        self.assertTrue(all(call.kwargs["check"] is False for call in run.call_args_list))
+
+    def test_security_audit_unsupported_platform_runs_no_commands(self) -> None:
+        with (
+            mock.patch.object(watchman.sys, "platform", "linux"),
+            mock.patch.object(watchman.subprocess, "run") as run,
+        ):
+            report = watchman.run_security_posture_check()
+        self.assertEqual(report["summary"]["unsupported"], 3)
+        self.assertEqual(watchman.security_posture_exit_code(report), 2)
+        run.assert_not_called()
+
+    def test_security_audit_reports_unknown_when_system_command_fails(self) -> None:
+        results = [
+            mock.Mock(returncode=1, stdout="", stderr="permission denied"),
+            mock.Mock(returncode=1, stdout="", stderr="permission denied"),
+            mock.Mock(returncode=1, stdout="", stderr="permission denied"),
+        ]
+        with (
+            mock.patch.object(watchman.sys, "platform", "darwin"),
+            mock.patch.object(watchman.subprocess, "run", side_effect=results),
+        ):
+            report = watchman.run_security_posture_check()
+        self.assertEqual(report["summary"]["unknown"], 3)
+        self.assertEqual(watchman.security_posture_exit_code(report), 2)
+        self.assertTrue(all("permission denied" in check["detail"] for check in report["checks"]))
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits are not portable to Windows")
+    def test_protected_folder_audit_detects_group_or_other_write_bits(self) -> None:
+        folder = self.tmp / "protected"
+        folder.mkdir()
+        file = folder / "shared.txt"
+        file.write_text("test")
+        file.chmod(0o666)
+        with (
+            mock.patch.object(watchman.sys, "platform", "darwin"),
+            mock.patch.object(watchman, "_count_macos_acl_entries", return_value=(0, True)),
+        ):
+            result = watchman.audit_protected_directory(str(folder))
+        self.assertEqual(result["status"], "needs_attention")
+        self.assertIn("andere 1", result["detail"])
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits are not portable to Windows")
+    def test_protected_folder_audit_does_not_claim_acl_safety(self) -> None:
+        folder = self.tmp / "private"
+        folder.mkdir()
+        folder.chmod(0o700)
+        with (
+            mock.patch.object(watchman.sys, "platform", "darwin"),
+            mock.patch.object(watchman, "_count_macos_acl_entries", return_value=(1, True)),
+        ):
+            result = watchman.audit_protected_directory(str(folder))
+        self.assertEqual(result["status"], "unknown")
+        self.assertIn("ACLs auf 1 Objekten", result["detail"])
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits are not portable to Windows")
+    def test_protected_folder_audit_reports_clean_modes_when_no_acls_exist(self) -> None:
+        folder = self.tmp / "private"
+        folder.mkdir()
+        folder.chmod(0o700)
+        with (
+            mock.patch.object(watchman.sys, "platform", "darwin"),
+            mock.patch.object(watchman, "_count_macos_acl_entries", return_value=(0, True)),
+        ):
+            result = watchman.audit_protected_directory(str(folder))
+        self.assertEqual(result["status"], "ok")
+        self.assertIn("Keine ACLs erkannt", result["detail"])
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits are not portable to Windows")
+    def test_protected_folder_audit_marks_entry_limit_as_incomplete(self) -> None:
+        folder = self.tmp / "private"
+        folder.mkdir()
+        (folder / "first.txt").write_text("first")
+        (folder / "second.txt").write_text("second")
+        folder.chmod(0o700)
+        with (
+            mock.patch.object(watchman.sys, "platform", "darwin"),
+            mock.patch.object(watchman, "MAX_PROTECTED_FOLDER_ENTRIES", 2),
+            mock.patch.object(watchman, "_count_macos_acl_entries", return_value=(0, True)),
+        ):
+            result = watchman.audit_protected_directory(str(folder))
+        self.assertEqual(result["status"], "unknown")
+        self.assertIn("Limit erreicht: ja", result["detail"])
+        self.assertIn("geprüft 2 Einträge", result["detail"])
+
+    def test_macos_acl_audit_detects_acl_marker(self) -> None:
+        with mock.patch.object(
+            watchman.subprocess,
+            "run",
+            return_value=mock.Mock(
+                returncode=0,
+                stdout="-rw-r--r--+  1 user  staff  4 Jan  2 00:00 document.txt\n",
+                stderr="",
+            ),
+        ) as run:
+            count, complete = watchman._count_macos_acl_entries([Path("/Users/user/document.txt")])
+        self.assertEqual(count, 1)
+        self.assertTrue(complete)
+        self.assertEqual(run.call_args.args[0][:2], ["/bin/ls", "-lde"])
+
+    def test_protected_folder_profiles_persist_and_read_without_writes(self) -> None:
+        folder = self.tmp / "protected"
+        folder.mkdir()
+        watchman.save_settings({"protected_dirs": [folder], "notifications": True})
+        mtime_before = watchman.DB_FILE.stat().st_mtime_ns
+        folders, error = watchman.load_protected_directories_read_only()
+        notifications_enabled, notification_error = watchman.load_notifications_read_only()
+        mtime_after = watchman.DB_FILE.stat().st_mtime_ns
+        self.assertIsNone(error)
+        self.assertIsNone(notification_error)
+        self.assertEqual(folders, [str(folder)])
+        self.assertTrue(notifications_enabled)
+        self.assertEqual(mtime_before, mtime_after)
+
+    def test_security_audit_cli_emits_json_without_loading_settings(self) -> None:
+        report: watchman.SecurityAuditReport = {
+            "checked_at": "2027-01-02 00:00:00",
+            "platform": "macOS",
+            "read_only": True,
+            "checks": [],
+            "summary": {"ok": 0, "needs_attention": 0, "unknown": 0, "unsupported": 0},
+        }
+        protected_folder = self.tmp / "protected"
+        with (
+            mock.patch.object(
+                watchman.sys,
+                "argv",
+                ["watchman.py", "--security-audit", "--json", "--protect-dir", str(protected_folder)],
+            ),
+            mock.patch.object(watchman, "load_settings") as load_settings,
+            mock.patch.object(
+                watchman,
+                "load_protected_directories_read_only",
+                return_value=(["/saved/protected"], None),
+            ),
+            mock.patch.object(
+                watchman,
+                "load_notifications_read_only",
+                return_value=(True, None),
+            ),
+            mock.patch.object(watchman, "set_notifications_enabled") as set_notifications,
+            mock.patch.object(
+                watchman,
+                "run_security_posture_check",
+                return_value=report,
+            ) as audit,
+            mock.patch.object(watchman, "record_security_audit") as log_audit,
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            result = watchman.main()
+        self.assertEqual(result, 0)
+        self.assertEqual(json.loads(output.getvalue()), report)
+        load_settings.assert_not_called()
+        audit.assert_called_once_with(
+            ["/saved/protected", str(protected_folder)],
+            include_startup_items=False,
+            reset_startup_baseline=False,
+        )
+        set_notifications.assert_called_once_with(True)
+        log_audit.assert_called_once_with(report)
 
     def test_detect_default_route_subnet_on_linux(self) -> None:
         results = [
