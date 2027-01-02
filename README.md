@@ -1,75 +1,76 @@
 # Watchman
 
-*English documentation: [README.en.md](README.en.md)*
+*German documentation: [README.de.md](README.de.md)*
 
-Ein interaktiver Sicherheits-Wächter auf Python-Basis (ohne externe Abhängigkeiten, zweisprachig **Deutsch / English**), der **Heimnetz-Check** und **Dateiänderungs-Tracker** mit **Sprachauswahl-Menü**, **animiertem Feuer-Banner** und **interaktiven Terminal-Seiten** vereint.
+An interactive, zero-dependency Python security watcher (bilingual **English / Deutsch**) combining a **home network check** and a **file integrity tracker** with a **language selector menu**, an **animated fire banner**, and **interactive terminal pages**.
 
-## Voraussetzungen
+**Languages:** Watchman's interface is available in English and German. Choose a language at startup or pass `--lang en` / `--lang de`.
 
-- Python 3.10 oder neuer (nur Standardbibliothek)
-- `arp` für die Netzwerkliste
-- Optionaler Ping-Sweep: `ping` und Netzwerkinformationen (`ip` unter Linux, `route`/`ifconfig` unter macOS, PowerShell unter Windows). Ohne verfügbare Netzwerkinformationen wird der Sweep übersprungen.
-- Optionales ereignisbasiertes Datei-Monitoring: `python3 -m pip install watchdog` (ohne `watchdog` bleibt das reguläre Polling aktiv).
+## Requirements
 
-### Schnellinstallation (macOS)
+- Python 3.10 or newer (standard library only)
+- `arp` for the network inventory
+- Optional ping sweep: `ping` and network information tools (`ip` on Linux, `route`/`ifconfig` on macOS, PowerShell on Windows). The sweep is skipped if subnet information is unavailable.
+- Optional event-based file monitoring: `python3 -m pip install watchdog` (regular polling remains active without `watchdog`).
 
-Falls Homebrew noch fehlt, kannst du es zuerst mit dem offiziellen Installer installieren (optional):
+### Quick Install (macOS)
+
+If Homebrew is not installed yet, you can optionally install it first with the official installer:
 
 ```bash
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
 ```
 
-Danach installiert dieser Befehl Python und Git, klont das Repository und startet Watchman:
+Then this command installs Python and Git, clones the repository, and starts Watchman:
 
 ```bash
 brew install python git && git clone https://github.com/DonChubio/Watchman.git && cd Watchman/watchman-feature && python3 watchman.py
 ```
 
-## Starten (mit interaktiven Seiten)
+## Getting Started
 
-Im Projektverzeichnis ausführen:
+Run inside the project folder:
 
 ```bash
-cd /pfad/zu/watchman
+cd /path/to/watchman
 python3 watchman.py
 ```
 
-Beim Start erscheint ein formatiertes **Sprachauswahl-Menü** (`Deutsch` / `English`, steuerbar mit `↑`/`↓`, `[1/2]` und `Enter`; direkt überspringbar mit `--lang de` oder `--lang en`). Danach läuft ein kurzes **animiertes `WATCHMAN`-Feuer-Banner** (mit `Strg+C` überspringbar; in den Einstellungen per `[B]` wiederholbar). Der Hauptmenüpunkt `[B]` startet Watchman neu. Über die Navigationsleiste wechselst du direkt ohne Enter zwischen allen Seiten (`[1–6]`, `←`/`→`, `[M]` Menü, `[0]`/`[Q]` Beenden):
+On startup, a formatted **language selection menu** lets you pick `Deutsch` or `English` (navigate with `↑`/`↓`, `[1/2]`, and `Enter`, or skip straight via `--lang en` / `--lang de`). Afterward, a short **animated `WATCHMAN` fire banner** plays (`Ctrl+C` skips it; `[B]` in Settings replays it). The main-menu `[B]` restarts Watchman. Switch directly between pages with a single keypress (`[1–6]`, `←`/`→`, `[M]` Menu, `[0]`/`[Q]` Exit):
 
-- **`[1]` Heimnetz-Check** – liest die **ARP-Tabelle** *(bekannte Geräte im lokalen Netzwerk)* und meldet unbekannte neue Geräte. *(Aktionen: `[R]` Neu scannen, `[P]` Ping ein/aus, `[N]` Gerätenamen vergeben, `[X]` Basis neu setzen)*
-- **`[2]` Datei-Tracker** – vergleicht **Größe/Änderungszeit** *(Cache-Schnellprüfung)* sowie **SHA-256-Fingerabdrücke** für einen oder mehrere Ordner und meldet geänderte, neue oder gelöschte Dateien. Das Standardlimit beträgt **1.000.000 Dateien**. Unvollständige Scans wegen Lesefehlern oder Limitüberschreitung aktualisieren weder Baseline noch Löschalarme; letzter vollständiger Scan und Scan-Abdeckung werden angezeigt. Lange Scans zeigen eine Flammen-Ladeanimation. Im Datei-Tracker und Komplett-Check kannst du bei mindestens 10 Änderungen mit `[S]` die lange Dateiliste per Sweep-Animation überspringen; alle Details bleiben im Verlauf. Über `[O]` kannst du Ordner per Dateibrowser hinzufügen. *(Aktionen: `[R]` Neu, `[O]` Ordner, `[G]` Ignorier-Muster, `[X]` Basis neu setzen)*
-- **`[3]` Komplett-Check** – führt beide Checks nacheinander aus. *(Aktionen: `[R]` Neu scannen, `[P]` Ping, `[O]` Ordner)*
-- **`[4]` Live-Überwachung** – prüft Dateiänderungen alle 2 Sekunden oder ereignisbasiert (mit periodischem vollständigem Fallback-Scan) und das Netzwerk im eingestellten *N*-Sekunden-Intervall *(jederzeit per `1–6`/`←`/`→` umschaltbar; `Strg+C` kehrt im interaktiven Modus ins Menü zurück)*.
-- **`[5]` Einstellungen** – überwachte Ordner (`[O]`) und geschützte Ordner (`[C]`) lassen sich per Dateibrowser auswählen. Dazu Ping-Sweep (`[P]`), Scan-Ziel (`[N]`: automatisch, Interface oder IPv4-CIDR), Netzwerkintervall (`[I]`), Ignorier-Muster (`[G]`), Datei-Limit (`[L]`), optionale begrenzte Text-Diffs (`[D]`), optionale Ereignisüberwachung (`[W]`), lokaler Integritätshinweis (`[J]`), Benachrichtigungen (`[A]`), Sprache (`[T]`), Vergleichsstand-Reset (`[X]`) und Banner (`[B]`). Einstellungen werden dauerhaft in SQLite (`watchman.db`) gespeichert.
-- **`[6]` Verlauf** – protokolliert Alarme, IP-Wechsel, Dateiänderungen, Sicherheitsprüfungen und Scan-Zusammenfassungen. Benachrichtigungen werden je Scan gebündelt; aktive Alarme können einzeln mit `[A]` quittiert werden und bleiben bis zur nächsten Zustandsänderung quittiert. *(Aktionen: `↑`/`↓` Auswahl, `[A]` Alarm quittieren, `[F]` Filter, `[S]` Textsuche, `[E]` Export als MD/JSON/CSV, `[R]` Aktualisieren, `[C]` Leeren)*
-- **`[0]` Beenden** – kehrt sauber zur normalen Terminal-Ansicht zurück.
+- **`[1]` Network Check** – reads the **ARP table** *(known devices on your local network)* and flags unknown new devices. *(Actions: `[R]` Scan, `[P]` Ping on/off, `[N]` Name device, `[X]` Reset baseline)*
+- **`[2]` File Tracker** – checks **file size & modification time** *(fast cache pre-check)* plus **SHA-256 hashes** across one or more folders and reports modified, new, or deleted files. The default limit is **1,000,000 files**. Incomplete scans caused by unreadable entries or the limit do not update baselines or deletion alerts; coverage and the last complete scan are shown. Long scans show a flame loading animation. In File Tracker and Full Check, when at least 10 changes are found, press `[S]` to skip the long file list with a sweep animation; all details remain in History. Add folders through the file browser with `[O]`. *(Actions: `[R]` Scan, `[O]` Folders, `[G]` Ignore patterns, `[X]` Reset baseline)*
+- **`[3]` Full Check** – runs both checks together. *(Actions: `[R]` Scan again, `[P]` Ping, `[O]` Folders)*
+- **`[4]` Live Watch** – checks file changes every 2 seconds or event-based (with periodic full fallback scans) and the network at the configured *N*-second interval *(switch tabs anytime via `1–6`/`←`/`→`; `Ctrl+C` returns to the menu in interactive mode)*.
+- **`[5]` Settings** – choose watched folders (`[O]`) and protected folders (`[C]`) with the file browser. Also includes ping sweep (`[P]`), scan target (`[N]`: automatic, interface, or IPv4 CIDR), network interval (`[I]`), ignore patterns (`[G]`), file limit (`[L]`), optional bounded text diffs (`[D]`), optional event monitoring (`[W]`), local integrity warning (`[J]`), notifications (`[A]`), language (`[T]`), baseline reset (`[X]`), and banner (`[B]`). Settings persist in SQLite (`watchman.db`).
+- **`[6]` History** – logs alerts, IP changes, file events, security audits, and scan summaries. Notifications are grouped per scan; active alerts can be acknowledged individually with `[A]` and remain acknowledged until the next state change. *(Actions: `↑`/`↓` Select, `[A]` Acknowledge alert, `[F]` Filter, `[S]` Search, `[E]` Export MD/JSON/CSV, `[R]` Refresh, `[C]` Clear)*
+- **`[0]` Exit** – cleanly restores the normal terminal screen.
 
-Neue Geräte und Dateiänderungen bleiben so lange markiert, bis der Vergleichsstand bewusst per **`[X]`** (mit Vorschau und Bestätigung) oder per CLI mit `--reset-baseline --confirm-reset-baseline` ersetzt wird.
+New devices and file changes remain flagged until you explicitly replace the baseline via **`[X]`** (with preview and confirmation) or the CLI command `--reset-baseline --confirm-reset-baseline`.
 
-### Direkt per Befehl (ohne Menü)
-- Einmalig auf Englisch: `python3 watchman.py --lang en --once`
-- Einmalig beide Checks: `python3 watchman.py --once`
-- Dauerüberwachung alle 30 Sek.: `python3 watchman.py --watch 30`
-- Nur Heimnetz (mit Ping-Refresh): `python3 watchman.py --network --ping-subnet`
-- Mehrere Ordner überwachen: `python3 watchman.py --files -d /pfad/eins -d /pfad/zwei`
-- Mit Ignorier-Mustern & Limit: `python3 watchman.py --files --ignore "*.log,*.tmp" --max-files 1000`
-- Begrenzte Diffs kleiner UTF-8-Textdateien: `python3 watchman.py --files --text-diffs`
-- Nach Prüfung den aktuellen Zustand als vertrauenswürdig versiegeln: `python3 watchman.py --accept-integrity`
-- Ping-Sweep über ein bestimmtes Interface: `python3 watchman.py --interface en0`
-- Ping-Sweep für ein manuelles IPv4-Subnetz: `python3 watchman.py --subnet 192.168.1.0/24`
-- Logs datensparsam exportieren: `python3 watchman.py --export-logs md --redact --export-out /pfad/bericht.md`
-- JSON-Ausgabe für Skripte/Cronjobs: `python3 watchman.py --once --json`
-- Mit Live-Benachrichtigungen (macOS): `python3 watchman.py --watch 30 --notify`
-- Vergleichsstand zuerst unverändert vorschauen: `python3 watchman.py --preview-reset-baseline`
-- Vorschau bestätigen und Vergleichsstand ersetzen: `python3 watchman.py --reset-baseline --confirm-reset-baseline`
-- Ereignisbasierte Live-Dateiüberwachung aktivieren: Einstellungen `[W]` (benötigt optional `watchdog`)
-- Autostart für macOS LaunchAgent oder Linux systemd-User-Service installieren/entfernen/prüfen: `python3 watchman.py --install-autostart`, `--remove-autostart` oder `--autostart-status`
-- macOS-Sicherheitsstatus nur lesend prüfen: `python3 watchman.py --security-audit`
-- Sicherheitsbefunde als macOS-Mitteilung senden: `python3 watchman.py --security-audit --notify`
-- Sicherheitsbericht als JSON: `python3 watchman.py --security-audit --json`
-- Ordnerberechtigungen im Bericht ergänzen: `python3 watchman.py --security-audit --protect-dir ~/Documents --protect-dir ~/Pictures`
-- Anmeldeobjekte und LaunchAgents optional prüfen: `python3 watchman.py --security-audit --startup-audit`
-- Startobjekt-Baseline nach eigener Prüfung neu setzen: `python3 watchman.py --security-audit --startup-audit --reset-startup-baseline`
+### Direct CLI Usage (no menu)
+- Run once in English: `python3 watchman.py --lang en --once`
+- Live watch every 30 sec: `python3 watchman.py --watch 30`
+- Network check with ping sweep: `python3 watchman.py --network --ping-subnet`
+- Watch multiple folders: `python3 watchman.py --files -d /path/one -d /path/two`
+- Ignore patterns & file limit: `python3 watchman.py --files --ignore "*.log,*.tmp" --max-files 1000`
+- Bounded diffs for small UTF-8 text files: `python3 watchman.py --files --text-diffs`
+- After review, trust and seal the current state: `python3 watchman.py --accept-integrity`
+- Ping sweep on a specific interface: `python3 watchman.py --interface en0`
+- Ping sweep for a manual IPv4 subnet: `python3 watchman.py --subnet 192.168.1.0/24`
+- Export logs with message redaction: `python3 watchman.py --export-logs md --redact --export-out /path/report.md`
+- JSON output for scripts/cron: `python3 watchman.py --once --json`
+- With live notifications (macOS): `python3 watchman.py --watch 30 --notify`
+- Preview baseline reset without changes: `python3 watchman.py --preview-reset-baseline`
+- Confirm the preview and reset baselines: `python3 watchman.py --reset-baseline --confirm-reset-baseline`
+- Enable event-based live file monitoring: Settings `[W]` (optional `watchdog` required)
+- Install/remove/check a macOS LaunchAgent or Linux systemd user service: `python3 watchman.py --install-autostart`, `--remove-autostart`, or `--autostart-status`
+- Read-only macOS security check: `python3 watchman.py --security-audit`
+- Send security findings as macOS notifications: `python3 watchman.py --security-audit --notify`
+- Security report as JSON: `python3 watchman.py --security-audit --json`
+- Include folder permissions: `python3 watchman.py --security-audit --protect-dir ~/Documents --protect-dir ~/Pictures`
+- Optionally audit login items and LaunchAgents: `python3 watchman.py --security-audit --startup-audit`
+- Reset the startup-item baseline after review: `python3 watchman.py --security-audit --startup-audit --reset-startup-baseline`
 
 ## Tests
 
@@ -77,14 +78,14 @@ Neue Geräte und Dateiänderungen bleiben so lange markiert, bis der Vergleichss
 python3 -m unittest discover -s tests -v
 ```
 
-## Hinweis
+## Notice
 
-Nur im eigenen Netzwerk und für eigene Verzeichnisse verwenden. Vergleichsstände und Ereignis-Logs werden transaktionssicher in SQLite (`watchman.db`, Python-Standardbibliothek `sqlite3`) gespeichert; vorhandene Alt-Dateien (`known_devices.json`, `file_baseline.json`, `watchman_events.jsonl`) werden beim ersten Start automatisch übernommen. Datenbank, Integritätsdatei und Standard-Exporte (`watchman.db*`, `watchman_integrity.json`, `watchman_export_*`) bleiben lokal und sind per `.gitignore` ausgeschlossen.
+Use only on your own network and your own directories. Baselines and event logs are stored transaction-safely in SQLite (`watchman.db`, Python stdlib `sqlite3`); any existing legacy files (`known_devices.json`, `file_baseline.json`, `watchman_events.jsonl`) are migrated automatically on first run. The database, integrity sidecar, and default exports (`watchman.db*`, `watchman_integrity.json`, `watchman_export_*`) stay local and are excluded via `.gitignore`.
 
-`--security-audit` prüft unter macOS lesend Firewall, FileVault und automatische Update-Prüfungen und protokolliert Befunde lokal in `watchman.db`. Sicherheits- und Dateialarme senden eine macOS-Mitteilung, wenn die Benachrichtigungsoption `[A]` aktiv ist; `--notify` aktiviert sie für den aktuellen Aufruf. Im Einstellungsmenü (`[5]` → `[C]`) kannst du geschützte Ordner dauerhaft hinzufügen oder entfernen; der Bericht prüft diese Auswahl automatisch. Wiederholtes `--protect-dir` ergänzt Ordner nur für einen Aufruf. Die begrenzte Ordnerprüfung untersucht Gruppen-/Andere-Schreibbits und erkennt ACL-Einträge; ACL-Rechte werden nicht effektiv ausgewertet und deshalb als „nicht ermittelbar“ gemeldet.
+`--security-audit` checks the macOS firewall, FileVault, and automatic update checks, and stores findings locally in `watchman.db`. Security and file alerts send a macOS notification when Settings (`[A]`) is enabled; `--notify` enables notifications for the current invocation. Add or remove persistent protected folders in Settings (`[5]` → `[C]`); the audit includes them automatically. Repeated `--protect-dir` options add folders for one invocation only. The bounded folder check inspects group/other write bits and detects ACL entries, but does not calculate effective ACL permissions; folders with ACLs are therefore reported as unknown.
 
-Mit `--startup-audit` werden Anmeldeobjekte und LaunchAgents/Daemons optional inventarisiert. Der erste vollständige Lauf speichert eine lokale Baseline und meldet sie als „nicht ermittelbar“, damit du die Einträge prüfen kannst. Spätere Änderungen werden gemeldet und protokolliert; nach eigener Prüfung kannst du die Baseline mit `--reset-startup-baseline` neu setzen. Es werden keine Administrator- oder Full-Disk-Access-Rechte angefordert; nicht lesbare Bereiche bleiben als unvollständig markiert. Das Audit verändert keine macOS-Sicherheitseinstellungen und installiert keine Updates. Exit-Code `0` bedeutet alle Prüfungen OK, `1` mindestens ein Befund mit Handlungsbedarf und `2` mindestens eine nicht ermittelbare oder nicht unterstützte Prüfung ohne Befund mit Handlungsbedarf.
+`--startup-audit` optionally inventories login items and LaunchAgents/Daemons. The first complete run saves a local baseline and reports it as unknown so you can review the entries. Later changes are reported and logged; after reviewing them, you can reset the baseline with `--reset-startup-baseline`. Watchman does not request administrator or Full Disk Access; unreadable areas remain marked incomplete. The audit does not change macOS security settings or install updates. Exit code `0` means all checks passed, `1` means at least one finding needs attention, and `2` means at least one check could not be determined or is unsupported and no finding needs attention.
 
-Mit `--redact` werden Nachrichteninhalte in exportierten Ereignissen durch `[REDACTED]` ersetzt; Zeitstempel, Bereich und Stufe bleiben erhalten. Das Scan-Ziel (automatisch, Interface oder CIDR) wird in den Einstellungen gespeichert. `--interface` und `--subnet` überschreiben diese Auswahl nur für den aktuellen Aufruf. Ist ein gespeichertes Interface nicht verfügbar, zeigt Watchman einen Hinweis und verwendet die automatische Erkennung. Scan-Zusammenfassungen werden getrennt von Gerätealarmen gespeichert; die letzten 5.000 bleiben erhalten und erscheinen im Verlauf sowie im Export. Die Live-Überwachung prüft Dateiänderungen standardmäßig alle 2 Sekunden (Metadaten-Scan, keine Blockierung); Netzwerkprüfungen bleiben beim gewählten Intervall.
+`--redact` replaces exported event messages with `[REDACTED]` while keeping timestamps, scope, and level. The scan target (automatic, interface, or CIDR) is persisted in Settings. `--interface` and `--subnet` override the saved target for the current invocation only. If a saved interface is unavailable, Watchman warns and falls back to automatic detection. Scan summaries are stored separately from device alerts; the latest 5,000 are retained and included in History and exports. Live Watch polls file metadata every 2 seconds by default (detection only, no blocking); network checks keep their configured interval.
 
-Mit aktivierten Text-Diffs speichert Watchman nur erkannte UTF-8-Textdateien bis 16 KiB in der lokalen Datenbank; angezeigte Diffs sind auf 12 Zeilen begrenzt. Dateiinhalte werden nicht in Ereignis-Logs geschrieben. Ereignisbasierte Live-Überwachung nutzt optional `watchdog`; ohne Paket wird weiterhin alle 2 Sekunden gepollt, mit Paket erfolgt zusätzlich alle 60 Sekunden ein vollständiger Fallback-Scan. Der Autostart nutzt einen benutzerspezifischen macOS LaunchAgent oder Linux systemd-User-Service und lässt sich mit `--remove-autostart` rückgängig machen. Der Integritätshinweis vergleicht einen Baseline-Digest in SQLite mit `watchman_integrity.json` und erkennt einfache Änderungen oder fehlende Dateien. Er ist ausdrücklich best-effort: Wer Datenbank und Sidecar gemeinsam ändern kann, kann den Hinweis umgehen. Nach einer Prüfung kannst du den aktuellen Zustand mit `[J]` oder `--accept-integrity` neu versiegeln.
+When text diffs are enabled, Watchman stores only recognized UTF-8 text files up to 16 KiB in the local database; displayed diffs are capped at 12 lines. File contents are never written to event logs. Event-based live monitoring optionally uses `watchdog`; without it, Watchman polls every 2 seconds, and with it, also runs a full fallback scan every 60 seconds. Autostart uses a per-user macOS LaunchAgent or Linux systemd user service and can be undone with `--remove-autostart`. The integrity warning compares a baseline digest in SQLite with `watchman_integrity.json` and can flag simple edits or missing files. It is best-effort only: anyone able to alter both the database and sidecar can bypass it. After review, reseal the current state with `[J]` or `--accept-integrity`.
